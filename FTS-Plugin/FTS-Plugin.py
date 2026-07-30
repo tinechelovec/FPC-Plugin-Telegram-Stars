@@ -11,6 +11,9 @@ import math
 import shutil
 import threading
 import html as _html, base64 as _b64
+import io
+import socket
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from telebot.types import InlineKeyboardMarkup as K, InlineKeyboardButton as B
 from telebot.apihelper import ApiTelegramException
@@ -190,7 +193,7 @@ def _s64(x):
     return _b64.b64decode(x.encode()).decode('utf-8')
 
 NAME = 'FTS-Plugin'
-VERSION = '1.8.1'
+VERSION = '1.8.2'
 DESCRIPTION = 'Плагин по продаже звезд.'
 CREDITS = '@tinechelovec'
 UUID = 'fa0c2f3a-7a85-4c09-a3b2-9f3a9b8f8a75'
@@ -284,6 +287,503 @@ def _atomic_write_json(path, data):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+
+DEV_THC_API_URL = os.getenv('DEV_THC_API_URL', 'https://dev-thc-site.vercel.app').strip().rstrip('/')
+DEV_THC_PLUGIN_SLUG = 'fpc-telegram-stars'
+DEV_THC_CLIENT_VERSION = '1.1.1'
+DEV_THC_POLL_INTERVAL_SEC = max(30, int(os.getenv('DEV_THC_POLL_INTERVAL_SEC', '60')))
+DEV_THC_PLUGIN_KEY_EMBEDDED = '7xK9mP2vQ8wR4nL1zT6cY3bH5jS0dF'
+DEV_THC_STATE_FILE = os.path.join(PLUGIN_FOLDER, 'dev_thc_api.json')
+DEV_THC_CONNECT_TIMEOUT_SEC = max(2.0, float(os.getenv('DEV_THC_CONNECT_TIMEOUT_SEC', '8')))
+DEV_THC_READ_TIMEOUT_SEC = max(5.0, float(os.getenv('DEV_THC_READ_TIMEOUT_SEC', '30')))
+
+_DEV_THC_STATE_LOCK = threading.RLock()
+_DEV_THC_POLL_LOCK = threading.Lock()
+_DEV_THC_THREAD_STARTED = False
+_DEV_THC_STOP_EVENT = threading.Event()
+_DEV_THC_HASH_CACHE = {'signature': None, 'value': ''}
+_DEV_THC_LAST_STATUS = {
+    'last_poll_ts': 0,
+    'last_success_ts': 0,
+    'last_error': '',
+    'last_message_count': 0,
+    'integrity_state': 'unknown',
+    'version_state': 'unknown',
+}
+
+class _DevTHCRequestError(RuntimeError):
+    def __init__(self, message, status=None):
+        super().__init__(str(message))
+        self.status = status
+
+def _dev_thc_plugin_key():
+    value = (
+        os.getenv('DEV_THC_PLUGIN_KEY')
+        or os.getenv('FTS_DEV_THC_PLUGIN_KEY')
+        or DEV_THC_PLUGIN_KEY_EMBEDDED
+        or ''
+    )
+    value = str(value).strip()
+    if value == 'PASTE_PLUGIN_CLIENT_KEY_HERE':
+        return ''
+    return value
+
+def _dev_thc_default_state():
+    return {
+        'installation_id': uuid.uuid4().hex,
+        'installation_token': '',
+        'cursor': 0,
+        'registered': False,
+        'poll_interval': DEV_THC_POLL_INTERVAL_SEC,
+        'created_at': int(time.time()),
+    }
+
+def _dev_thc_load_state():
+    with _DEV_THC_STATE_LOCK:
+        try:
+            with open(DEV_THC_STATE_FILE, 'r', encoding='utf-8') as file:
+                data = json.load(file)
+            if not isinstance(data, dict):
+                raise ValueError('state root is not an object')
+        except Exception:
+            data = _dev_thc_default_state()
+        installation_id = str(data.get('installation_id') or '').strip()
+        if not _re.fullmatch(r'[A-Za-z0-9_-]{8,96}', installation_id):
+            data['installation_id'] = uuid.uuid4().hex
+            data['installation_token'] = ''
+            data['registered'] = False
+        data['cursor'] = _as_int(data.get('cursor'), 0, 0)
+        data['poll_interval'] = _as_int(
+            data.get('poll_interval'),
+            DEV_THC_POLL_INTERVAL_SEC,
+            30,
+            3600,
+        )
+        return data
+
+def _dev_thc_save_state(state):
+    with _DEV_THC_STATE_LOCK:
+        state = dict(state or {})
+        state['updated_at'] = int(time.time())
+        _atomic_write_json(DEV_THC_STATE_FILE, state)
+        try:
+            os.chmod(DEV_THC_STATE_FILE, 0o600)
+        except Exception:
+            pass
+
+def _dev_thc_plugin_hash():
+    try:
+        path = os.path.abspath(__file__)
+        stat = os.stat(path)
+        signature = (path, int(stat.st_mtime_ns), int(stat.st_size))
+        if _DEV_THC_HASH_CACHE.get('signature') == signature:
+            return _DEV_THC_HASH_CACHE.get('value') or ''
+        digest = hashlib.sha256()
+        with open(path, 'rb') as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b''):
+                digest.update(chunk)
+        value = digest.hexdigest()
+        _DEV_THC_HASH_CACHE.update(signature=signature, value=value)
+        return value
+    except Exception as error:
+        logger.debug(f'[DEV THC] Plugin hash unavailable: {error}')
+        return ''
+
+def _dev_thc_cardinal_version(cardinal):
+    for attr in ('version', 'VERSION', '__version__'):
+        value = getattr(cardinal, attr, None)
+        if value:
+            return str(value)[:64]
+    return ''
+
+def _dev_thc_base_payload(cardinal, state):
+    return {
+        'installationId': state['installation_id'],
+        'pluginSlug': DEV_THC_PLUGIN_SLUG,
+        'pluginVersion': VERSION,
+        'pluginHash': _dev_thc_plugin_hash(),
+        'cardinalVersion': _dev_thc_cardinal_version(cardinal),
+        'hostLabel': socket.gethostname()[:96],
+        'clientVersion': DEV_THC_CLIENT_VERSION,
+    }
+
+def _dev_thc_request(path, *, method='POST', payload=None, state=None, bootstrap=False, binary=False):
+    if not DEV_THC_API_URL.startswith('https://'):
+        raise _DevTHCRequestError('DEV_THC_API_URL must use HTTPS')
+    headers = {
+        'Accept': '*/*' if binary else 'application/json',
+        'User-Agent': f'DEV-THC-Cardinal/{DEV_THC_CLIENT_VERSION} {NAME}/{VERSION}',
+    }
+    if bootstrap:
+        key = _dev_thc_plugin_key()
+        if not key:
+            raise _DevTHCRequestError(
+                'DEV THC plugin key is not configured. Set DEV_THC_PLUGIN_KEY '
+                'or replace DEV_THC_PLUGIN_KEY_EMBEDDED in the plugin file.'
+            )
+        headers['X-DEV-THC-Key'] = key
+    token = str((state or {}).get('installation_token') or '').strip()
+    if token:
+        headers['Authorization'] = f'Bearer {token}'
+    url = f'{DEV_THC_API_URL}{path}'
+    try:
+        response = _HTTP.request(
+            method,
+            url,
+            json=payload if payload is not None else None,
+            headers=headers,
+            timeout=(DEV_THC_CONNECT_TIMEOUT_SEC, DEV_THC_READ_TIMEOUT_SEC),
+        )
+    except Exception as error:
+        raise _DevTHCRequestError(str(error)) from error
+    if response.status_code >= 400:
+        try:
+            body = response.json()
+            message = body.get('error') or body.get('description') or response.text
+        except Exception:
+            message = response.text
+        raise _DevTHCRequestError(
+            f'HTTP {response.status_code}: {str(message)[:500]}',
+            response.status_code,
+        )
+    if binary:
+        return response.content, response.headers.get('Content-Type', 'application/octet-stream')
+    try:
+        result = response.json()
+    except Exception as error:
+        raise _DevTHCRequestError('DEV THC API returned invalid JSON') from error
+    if not isinstance(result, dict):
+        raise _DevTHCRequestError('DEV THC API returned an invalid response')
+    return result
+
+def _dev_thc_register(cardinal, state=None):
+    state = dict(state or _dev_thc_load_state())
+    result = _dev_thc_request(
+        '/api/plugin/register',
+        payload=_dev_thc_base_payload(cardinal, state),
+        state=state,
+        bootstrap=True,
+    )
+    if result.get('ok') is not True:
+        raise _DevTHCRequestError(result.get('error') or 'Registration failed')
+    if result.get('installationToken'):
+        state['installation_token'] = str(result['installationToken'])
+    if not state.get('registered'):
+        state['cursor'] = _as_int(result.get('cursor'), 0, 0)
+    state['registered'] = True
+    state['poll_interval'] = _as_int(
+        result.get('pollIntervalSeconds'),
+        DEV_THC_POLL_INTERVAL_SEC,
+        30,
+        3600,
+    )
+    integrity = result.get('integrity') if isinstance(result.get('integrity'), dict) else {}
+    state['integrity_state'] = str(integrity.get('state') or 'unknown')
+    state['version_state'] = str(integrity.get('versionState') or 'unknown')
+    state['registered_at'] = int(time.time())
+    _dev_thc_save_state(state)
+    return state
+
+def _dev_thc_reset_installation(state):
+    next_state = _dev_thc_default_state()
+    next_state['cursor'] = _as_int((state or {}).get('cursor'), 0, 0)
+    _dev_thc_save_state(next_state)
+    return next_state
+
+def _dev_thc_poll(cardinal, state=None):
+    state = dict(state or _dev_thc_load_state())
+    if not state.get('installation_token'):
+        state = _dev_thc_register(cardinal, state)
+    payload = _dev_thc_base_payload(cardinal, state)
+    payload['cursor'] = _as_int(state.get('cursor'), 0, 0)
+    try:
+        result = _dev_thc_request('/api/plugin/poll', payload=payload, state=state)
+    except _DevTHCRequestError as error:
+        if error.status == 401:
+            state = _dev_thc_reset_installation(state)
+            state = _dev_thc_register(cardinal, state)
+            payload = _dev_thc_base_payload(cardinal, state)
+            payload['cursor'] = _as_int(state.get('cursor'), 0, 0)
+            result = _dev_thc_request('/api/plugin/poll', payload=payload, state=state)
+        else:
+            raise
+    if result.get('ok') is not True:
+        raise _DevTHCRequestError(result.get('error') or 'Poll failed')
+    integrity = result.get('integrity') if isinstance(result.get('integrity'), dict) else {}
+    state['integrity_state'] = str(integrity.get('state') or state.get('integrity_state') or 'unknown')
+    state['version_state'] = str(integrity.get('versionState') or state.get('version_state') or 'unknown')
+    return state, result
+
+def _dev_thc_ack(state, broadcast_id, status='delivered', error_text=''):
+    result = _dev_thc_request(
+        '/api/plugin/ack',
+        payload={
+            'installationId': state['installation_id'],
+            'broadcastId': str(broadcast_id),
+            'status': 'delivered' if status == 'delivered' else 'failed',
+            'error': str(error_text or '')[:300],
+        },
+        state=state,
+    )
+    if result.get('ok') is not True:
+        raise _DevTHCRequestError(result.get('error') or 'Acknowledgement failed')
+
+def _dev_thc_download_media(state, broadcast_id):
+    query = requests.compat.urlencode({
+        'id': str(broadcast_id),
+        'installationId': state['installation_id'],
+    })
+    return _dev_thc_request(
+        f'/api/plugin/media?{query}',
+        method='GET',
+        state=state,
+        binary=True,
+    )
+
+def _dev_thc_extract_ids(value, result):
+    if isinstance(value, dict):
+        identity_keys = ('id', 'chat_id', 'user_id', 'telegram_id')
+        if any(key in value for key in identity_keys):
+            for key in identity_keys:
+                if key in value:
+                    _dev_thc_extract_ids(value.get(key), result)
+            return
+        for key in value.keys():
+            _dev_thc_extract_ids(key, result)
+        for item in value.values():
+            if isinstance(item, (dict, list, tuple, set)):
+                _dev_thc_extract_ids(item, result)
+        return
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            _dev_thc_extract_ids(item, result)
+        return
+    if isinstance(value, bool) or value is None:
+        return
+    try:
+        number = int(str(value).strip())
+    except Exception:
+        return
+    if number:
+        result.add(number)
+
+def _dev_thc_authorized_chat_ids(cardinal):
+    result = set()
+    for path in (
+        'storage/cache/tg_authorized_users.json',
+        'storage/cache/telegram_authorized_users.json',
+        'storage/cache/authorized_users.json',
+    ):
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, 'r', encoding='utf-8') as file:
+                _dev_thc_extract_ids(json.load(file), result)
+        except Exception:
+            pass
+    try:
+        data = _load_settings()
+        for key, value in (data or {}).items():
+            if key in {SETTINGS_META_KEY, LEGACY_SETTINGS_KEY} or key in _RUNTIME_PROFILE_KEYS:
+                continue
+            if isinstance(value, dict):
+                _dev_thc_extract_ids(key, result)
+    except Exception:
+        pass
+    telegram = getattr(cardinal, 'telegram', None)
+    for owner in (telegram, cardinal):
+        if owner is None:
+            continue
+        for attr in (
+            'authorized_users', 'authorized_user_ids', 'admins', 'admin_ids',
+            'telegram_admins', 'tg_admins', 'users',
+        ):
+            try:
+                _dev_thc_extract_ids(getattr(owner, attr, None), result)
+            except Exception:
+                pass
+    return sorted(result)
+
+def _dev_thc_keyboard(message):
+    button = message.get('button') if isinstance(message, dict) else None
+    if not isinstance(button, dict):
+        return None
+    text = str(button.get('text') or '').strip()[:64]
+    url = str(button.get('url') or '').strip()
+    if not text or not url.startswith(('https://', 'http://', 'tg://')):
+        return None
+    keyboard = K()
+    keyboard.add(B(text, url=url))
+    return keyboard
+
+def _dev_thc_plain_text(message):
+    plain = str(message.get('textPlain') or '').strip()
+    if plain:
+        return plain
+    html_text = str(message.get('textHtml') or '')
+    return _re.sub(r'<[^>]+>', '', html_text).strip()
+
+def _dev_thc_send_text(bot, chat_id, text_html, text_plain, keyboard=None):
+    if not text_html and not text_plain:
+        return None
+    try:
+        return bot.send_message(
+            chat_id,
+            text_html or text_plain,
+            parse_mode='HTML' if text_html else None,
+            disable_web_page_preview=True,
+            reply_markup=keyboard,
+        )
+    except Exception:
+        return bot.send_message(
+            chat_id,
+            text_plain or _re.sub(r'<[^>]+>', '', text_html),
+            disable_web_page_preview=True,
+            reply_markup=keyboard,
+        )
+
+def _dev_thc_deliver(cardinal, message, media_bytes=None, media_type=None):
+    recipients = _dev_thc_authorized_chat_ids(cardinal)
+    if not recipients:
+        raise RuntimeError('Cardinal has no authorized Telegram users')
+    bot = cardinal.telegram.bot
+    text_html = str(message.get('textHtml') or '').strip()
+    text_plain = _dev_thc_plain_text(message)
+    keyboard = _dev_thc_keyboard(message)
+    successes = 0
+    failures = []
+    for chat_id in recipients:
+        try:
+            if media_bytes:
+                extension = '.png' if 'png' in str(media_type).lower() else '.webp' if 'webp' in str(media_type).lower() else '.jpg'
+                photo = io.BytesIO(media_bytes)
+                photo.name = f'dev_thc_announcement{extension}'
+                caption_html = text_html if text_html and len(text_html) <= 1024 else ''
+                caption_plain = text_plain if text_plain and len(text_plain) <= 1024 else ''
+                try:
+                    bot.send_photo(
+                        chat_id,
+                        photo,
+                        caption=caption_html or caption_plain or None,
+                        parse_mode='HTML' if caption_html else None,
+                        reply_markup=keyboard if (caption_html or caption_plain or not (text_html or text_plain)) else None,
+                    )
+                except Exception:
+                    photo.seek(0)
+                    bot.send_photo(
+                        chat_id,
+                        photo,
+                        caption=caption_plain or None,
+                        reply_markup=keyboard if (caption_plain or not (text_html or text_plain)) else None,
+                    )
+                if (text_html or text_plain) and not (caption_html or caption_plain):
+                    _dev_thc_send_text(bot, chat_id, text_html, text_plain, keyboard)
+            else:
+                _dev_thc_send_text(bot, chat_id, text_html, text_plain, keyboard)
+            successes += 1
+        except Exception as error:
+            failures.append(f'{chat_id}: {error}')
+            logger.warning(f'[DEV THC] Announcement delivery failed for {chat_id}: {error}')
+    if successes <= 0:
+        raise RuntimeError('; '.join(failures)[:500] or 'Announcement delivery failed')
+    if failures:
+        logger.warning(f'[DEV THC] Announcement delivered partially: {successes}/{len(recipients)}')
+    return successes
+
+def _dev_thc_process_once(cardinal):
+    if not _DEV_THC_POLL_LOCK.acquire(blocking=False):
+        return 0
+    try:
+        _DEV_THC_LAST_STATUS['last_poll_ts'] = int(time.time())
+        state, result = _dev_thc_poll(cardinal)
+        messages = result.get('messages') if isinstance(result.get('messages'), list) else []
+        delivered = 0
+        for message in messages:
+            if not isinstance(message, dict) or not message.get('id'):
+                continue
+            media_bytes = None
+            media_type = None
+            delivery_error = ''
+            try:
+                if message.get('hasPhoto'):
+                    media_bytes, media_type = _dev_thc_download_media(state, message['id'])
+                _dev_thc_deliver(cardinal, message, media_bytes, media_type)
+                _dev_thc_ack(state, message['id'], 'delivered')
+                delivered += 1
+            except Exception as error:
+                delivery_error = str(error)
+                try:
+                    _dev_thc_ack(state, message['id'], 'failed', delivery_error)
+                except Exception as ack_error:
+                    logger.warning(f'[DEV THC] Failed to acknowledge delivery error: {ack_error}')
+                logger.warning(f'[DEV THC] Announcement {message.get("id")} failed: {error}')
+            finally:
+                state['cursor'] = max(
+                    _as_int(state.get('cursor'), 0, 0),
+                    _as_int(message.get('seq'), 0, 0),
+                )
+                state['last_delivery_error'] = delivery_error[:300]
+                state['last_broadcast_id'] = str(message.get('id') or '')
+                state['last_delivery_at'] = int(time.time())
+                _dev_thc_save_state(state)
+        state['cursor'] = max(
+            _as_int(state.get('cursor'), 0, 0),
+            _as_int(result.get('cursor'), 0, 0),
+        )
+        state['last_poll_at'] = int(time.time())
+        _dev_thc_save_state(state)
+        _DEV_THC_LAST_STATUS.update(
+            last_success_ts=int(time.time()),
+            last_error='',
+            last_message_count=len(messages),
+            integrity_state=state.get('integrity_state', 'unknown'),
+            version_state=state.get('version_state', 'unknown'),
+        )
+        if messages:
+            logger.info(f'[DEV THC] Processed announcements: {delivered}/{len(messages)}')
+        return len(messages)
+    except Exception as error:
+        _DEV_THC_LAST_STATUS['last_error'] = str(error)[:500]
+        logger.debug(f'[DEV THC] Poll skipped: {error}')
+        raise
+    finally:
+        _DEV_THC_POLL_LOCK.release()
+
+def _dev_thc_worker(cardinal):
+    delay = DEV_THC_POLL_INTERVAL_SEC
+    while not _DEV_THC_STOP_EVENT.is_set():
+        try:
+            _dev_thc_process_once(cardinal)
+            state = _dev_thc_load_state()
+            delay = _as_int(state.get('poll_interval'), DEV_THC_POLL_INTERVAL_SEC, 30, 3600)
+        except Exception:
+            delay = min(max(delay * 2, 60), 900)
+        _DEV_THC_STOP_EVENT.wait(delay)
+
+def _dev_thc_start(cardinal):
+    global _DEV_THC_THREAD_STARTED
+    if _DEV_THC_THREAD_STARTED:
+        return
+    _DEV_THC_THREAD_STARTED = True
+    if not _dev_thc_plugin_key():
+        logger.warning(
+            '[DEV THC] API client is disabled: set DEV_THC_PLUGIN_KEY or replace '
+            'DEV_THC_PLUGIN_KEY_EMBEDDED in the plugin file.'
+        )
+        return
+    thread = threading.Thread(
+        target=_dev_thc_worker,
+        args=(cardinal,),
+        daemon=True,
+        name='FTS-DEV-THC-ANNOUNCEMENTS',
+    )
+    thread.start()
+    try:
+        cardinal.dev_thc_fts_thread = thread
+        cardinal.dev_thc_fts_stop_event = _DEV_THC_STOP_EVENT
+    except Exception:
+        pass
+
 def _try_parse_settings_text(txt):
     if txt is None: return None
     s = txt.lstrip('\ufeff').strip()
@@ -1663,45 +2163,118 @@ def _extract_username_from_any(x, depth=0):
     except Exception:
         pass
     return None
-def _check_username_exists(username, jwt, chat_id=None):
-    if not username: return False
-    uname = username.lstrip('@').strip()
+def _fragment_user_payload_exists(data, username):
+    if not isinstance(data, dict):
+        return False
+    uname = str(username or '').lstrip('@').strip().lower()
+    for key in ('username', 'user', 'id', 'telegram_username', 'telegramUser'):
+        value = data.get(key)
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            if _fragment_user_payload_exists(value, uname):
+                return True
+        elif key == 'username':
+            value_s = str(value).lstrip('@').strip().lower()
+            if value_s == uname or bool(value_s):
+                return True
+        elif value:
+            return True
+    for key in ('data', 'result', 'payload'):
+        if _fragment_user_payload_exists(data.get(key), uname):
+            return True
+    return False
+
+def _username_check_response_state(response, username):
+    status = int(getattr(response, 'status_code', 0) or 0)
+    body_text = str(getattr(response, 'text', '') or '')
+    try:
+        data = response.json()
+    except Exception:
+        data = None
+    payload_text = json.dumps(data, ensure_ascii=False) if isinstance(data, (dict, list)) else ''
+    low = (body_text + ' ' + payload_text).lower()
+    if status == 200 and _fragment_user_payload_exists(data, username):
+        return ('exists', status, 'ok')
+    if status in (401, 403) or any(x in low for x in (
+        'invalid token', 'invalid jwt', 'jwt expired', 'token expired',
+        'authentication credentials', 'not authenticated'
+    )):
+        return ('auth_error', status, 'Fragment JWT rejected')
+    if status == 404 or any(x in low for x in (
+        'user not found', 'username not found', 'does not exist',
+        'пользователь не найден', 'такого пользователя'
+    )):
+        return ('not_found', status, 'user not found')
+    if status == 429 or status in (408, 500, 502, 503, 504):
+        return ('unavailable', status, 'temporary Fragment API error')
+    if status == 400 and any(x in low for x in (
+        'username', 'telegram user', 'telegram_username', 'telegram-тег'
+    )):
+        return ('not_found', status, 'username rejected')
+    return ('unknown', status, body_text[:160] or 'unexpected response')
+
+def _check_username_status(username, jwt, chat_id=None):
+    if not _validate_username(username):
+        return ('not_found', 'invalid local format')
+    uname = str(username).lstrip('@').strip()
     urls = []
     for base in FRAGMENT_USER_URLS:
         base = (base or '').rstrip('/')
-        if base: urls.append(f'{base}/{uname}/')
+        if base:
+            urls.append(f'{base}/{uname}/')
     urls.append(f'{FRAGMENT_BASE}/misc/user/{uname}/')
+    urls = list(dict.fromkeys(urls))
     headers_with_jwt = {'Accept': 'application/json'}
-    if jwt: headers_with_jwt['Authorization'] = f'JWT {jwt}'
+    if jwt:
+        headers_with_jwt['Authorization'] = f'JWT {jwt}'
     proxy_cfg = _fragment_proxy_cfg(chat_id=chat_id, jwt=jwt)
     proxy_kwargs = _fragment_proxy_kwargs(jwt=jwt, chat_id=chat_id, cfg=proxy_cfg)
+    seen = []
     for url in urls:
-        try:
-            r = _HTTP.get(url, headers=headers_with_jwt, timeout=8, **proxy_kwargs)
-            if r.status_code == 200:
-                try:
-                    data = r.json()
-                    if isinstance(data, dict) and (data.get('username') or data.get('user') or data.get('id')): return True
-                except Exception:
-                    pass
-            r2 = _HTTP.get(url, headers={'Accept': 'application/json'}, timeout=8, **proxy_kwargs)
-            if r2.status_code == 200:
-                try:
-                    data = r2.json()
-                    if isinstance(data, dict) and (data.get('username') or data.get('user') or data.get('id')): return True
-                except Exception:
-                    pass
-        except Exception as e:
-            logger.debug(f'_check_username_exists {url} failed: {_fragment_proxy_redact_error(e, proxy_cfg)}')
-    return False
-def _check_username_exists_throttled(username, jwt, chat_id=None):
+        header_variants = [headers_with_jwt]
+        if jwt:
+            header_variants.append({'Accept': 'application/json'})
+        for headers in header_variants:
+            try:
+                response = _HTTP.get(url, headers=headers, timeout=8, **proxy_kwargs)
+                state, status, detail = _username_check_response_state(response, uname)
+                seen.append((state, status, detail, url))
+                if state == 'exists':
+                    return ('exists', f'HTTP {status}')
+            except Exception as e:
+                detail = _fragment_proxy_redact_error(e, proxy_cfg)
+                seen.append(('unavailable', 0, detail, url))
+                logger.debug(f'_check_username_status {url} failed: {detail}')
+    for wanted in ('auth_error', 'unavailable', 'unknown', 'not_found'):
+        row = next((x for x in seen if x[0] == wanted), None)
+        if row:
+            state, status, detail, _url = row
+            if state == 'unknown':
+                state = 'unavailable'
+            return (state, f'HTTP {status}: {detail}' if status else detail)
+    return ('unavailable', 'username check returned no usable response')
+
+def _check_username_exists(username, jwt, chat_id=None):
+    state, _detail = _check_username_status(username, jwt, chat_id=chat_id)
+    return state == 'exists'
+
+def _check_username_status_throttled(username, jwt, chat_id=None):
     key = str(chat_id) if chat_id is not None else '__global__'
     now = time.time()
     last = _last_username_check_ts.get(key, 0.0)
     wait = last + _USERNAME_CHECK_GAP - now
-    if wait > 0: time.sleep(min(wait + random.random() * _USERNAME_CHECK_JITTER, _USERNAME_CHECK_GAP + _USERNAME_CHECK_JITTER))
+    if wait > 0:
+        time.sleep(min(
+            wait + random.random() * _USERNAME_CHECK_JITTER,
+            _USERNAME_CHECK_GAP + _USERNAME_CHECK_JITTER
+        ))
     _last_username_check_ts[key] = time.time()
-    return _check_username_exists(username, jwt, chat_id=chat_id)
+    return _check_username_status(username, jwt, chat_id=chat_id)
+
+def _check_username_exists_throttled(username, jwt, chat_id=None):
+    state, _detail = _check_username_status_throttled(username, jwt, chat_id=chat_id)
+    return state == 'exists'
 def _as_balance_float(v):
     try:
         if isinstance(v, bool) or v is None: return None
@@ -2586,10 +3159,20 @@ def _classify_send_failure(resp_text, status, username, jwt):
     low = (reason or '').lower()
     if 'seqno' in low_resp:
         return ('seller', 'Неверная версия кошелька у продавца или кошелёк не инициализирован.')
-    if any((t in low for t in ('username', 'user not found', 'not found', 'invalid', 'does not exist'))):
+    username_error_markers = (
+        'username', 'user not found', 'username not found', 'telegram user',
+        'does not exist', 'пользователь с таким', 'пользователь не найден',
+        'telegram-тег', 'неверный telegram-тег'
+    )
+    if any((t in low for t in username_error_markers)):
         return ('username', 'Пользователь с таким @username не найден.')
-    if status == 400 and username and (not _check_username_exists_throttled(username, jwt)):
-        return ('username', 'Пользователь с таким @username не найден.')
+    if status == 400 and username:
+        check_state, check_detail = _check_username_status_throttled(username, jwt)
+        if check_state == 'not_found':
+            return ('username', 'Пользователь с таким @username не найден.')
+        if check_state == 'auth_error':
+            return ('seller', 'JWT Fragment отклонён. Нужна повторная авторизация продавца.')
+        logger.warning(f'Username re-check inconclusive for @{username}: {check_state} ({check_detail})')
     if any((t in low for t in ('balance', 'not enough', 'jetton', 'комисс'))):
         return ('seller', reason or 'Недостаточно средств на кошельке Fragment.')
     return ('seller', reason or 'Ошибка обработки заказа.')
@@ -5597,6 +6180,7 @@ def init_cardinal(cardinal):
     tg = cardinal.telegram
     bot = tg.bot
     _start_auto_maintenance(cardinal)
+    _dev_thc_start(cardinal)
     try:
         cardinal.add_telegram_commands(UUID, [('fnp', 'Открыть панель FNP Stars', True), ('fnphelp', 'Информация FNP Stars', True), ('stars_thc', 'Открыть панель FNP Stars (прямая команда)', True), ('fix_fts', 'Починить конфиг и настройки FTS', True)])
     except Exception:
@@ -8846,10 +9430,32 @@ def _send_pending_item(cardinal, chat_id, item):
     if qty < 50:
         _safe_send(cardinal, chat_id, f'Минимум 50⭐. Заказ #{oid or "—"}.')
         return
-    if not _skip_username_check(chat_id) and not _check_username_exists_throttled(username, jwt, chat_id):
-        item.update(stage='await_username', finalized=False, candidate=None)
-        _safe_send(cardinal, chat_id, _tpl(chat_id, 'username_invalid', order_id=oid))
-        return
+    if not _skip_username_check(chat_id):
+        check_state, check_detail = _check_username_status_throttled(username, jwt, chat_id)
+        _order_log(
+            'info' if check_state == 'exists' else 'warn',
+            'username_check',
+            oid=oid or 'noid', chat_id=chat_id, qty=qty, username=username,
+            result=check_state, detail=check_detail
+        )
+        if check_state == 'not_found':
+            item.update(stage='await_username', finalized=False, candidate=None)
+            _safe_send(cardinal, chat_id, _tpl(chat_id, 'username_invalid', order_id=oid))
+            return
+        if check_state == 'auth_error':
+            item.update(stage='await_confirm', finalized=False, candidate=username)
+            _safe_send(
+                cardinal,
+                chat_id,
+                '⚠️ Не удалось проверить и отправить звёзды: JWT Fragment отклонён. '
+                'Ник сохранён. Обновите токен в настройках и затем отправьте «+» повторно.'
+            )
+            return
+        if check_state == 'unavailable':
+            logger.warning(
+                f'Username pre-check unavailable for @{username}; '
+                f'continuing with order request: {check_detail}'
+            )
     _safe_send(cardinal, chat_id, _tpl(chat_id, 'sending', qty=qty, username=username))
     was_head = item is _current(chat_id)
     _set_sending(chat_id, True)
@@ -9176,10 +9782,31 @@ def new_message_handler(cardinal, event):
         nick_items = [x for x in _q(chat_id) if str(x.get('stage')) in {'await_username', 'await_confirm'} and (not x.get('finalized'))]
         nick_oids = [str(x.get('order_id')) for x in nick_items if x.get('order_id')]
         many_nick_orders = len(nick_oids) > 1
-        m_plus = _re.match('^\\s*(?:\\+{1,2}|ok|да)\\s*$', text, _re.I)
+        m_plus = _re.fullmatch('\\s*(?:\\+{1,2}|ok|да)\\s*', text, _re.I)
         if m_plus and author != 'funpay':
-            _order_log('info', 'plus_received', oid=pend.get('order_id') if pend else 'noid', chat_id=chat_id, qty=pend.get('qty') if pend else None, username=pend.get('candidate') if pend else None)
-            _schedule_confirm_send(cardinal, chat_id)
+            candidate = str((pend or {}).get('candidate') or '').lstrip('@').strip()
+            stage = str((pend or {}).get('stage') or '')
+            oid = (pend or {}).get('order_id')
+            _order_log(
+                'info', 'plus_received', oid=oid or 'noid', chat_id=chat_id,
+                qty=(pend or {}).get('qty'), username=candidate or None, stage=stage
+            )
+            if stage != 'await_confirm' or not _validate_username(candidate):
+                _order_log(
+                    'warn', 'plus_without_username', oid=oid or 'noid', chat_id=chat_id,
+                    qty=(pend or {}).get('qty'), stage=stage
+                )
+                _safe_send(
+                    cardinal,
+                    chat_id,
+                    'Сначала пришлите Telegram-тег в формате @username. '
+                    'Символ «+» используется только для подтверждения уже принятого ника.'
+                )
+                return
+            if oid:
+                _schedule_confirm_send(cardinal, chat_id, str(oid))
+            else:
+                _schedule_confirm_send(cardinal, chat_id)
             return
         username = _extract_username_from_order_text(text)
         if not username:
@@ -9220,9 +9847,6 @@ def new_message_handler(cardinal, event):
             _schedule_confirm_send(cardinal, chat_id)
             return
         _safe_send(cardinal, chat_id, f'Проверьте данные:\n- Количество: {qty}⭐\n- Ник: @{uname}\n\nЕсли всё верно — ответьте "+".\nЧтобы изменить — пришлите другой тег в формате @username.')
-        if str(pend.get('stage')) == 'await_confirm' and text.lower() in {'+', '++', 'да', 'ок', 'ok'}:
-            _schedule_confirm_send(cardinal, chat_id)
-            return
     except Exception as e:
         logger.exception(f'new_message_handler error: {e}')
 BIND_TO_PRE_INIT = [init_cardinal]
