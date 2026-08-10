@@ -193,7 +193,7 @@ def _s64(x):
     return _b64.b64decode(x.encode()).decode('utf-8')
 
 NAME = 'FTS-Plugin'
-VERSION = '1.8.2'
+VERSION = '1.8.3'
 DESCRIPTION = 'Плагин по продаже звезд.'
 CREDITS = '@tinechelovec'
 UUID = 'fa0c2f3a-7a85-4c09-a3b2-9f3a9b8f8a75'
@@ -268,7 +268,7 @@ SETTINGS_SCHEMA_VERSION = 8
 ORDERS_SCHEMA_VERSION = 1
 LEGACY_SETTINGS_KEY = '__legacy__'
 SETTINGS_META_KEY = '__meta__'
-_CFG_KNOWN_KEYS = {'plugin_enabled', 'lots_active', 'auto_refund', 'auto_deactivate', 'preorder_username', 'instruction_acknowledged', 'unit_star_price', 'markup_percent', 'fragment_jwt', 'wallet_version', 'balance_ton', 'balance_usdt', 'last_wallet_raw', 'fragment_proxy_type', 'fragment_proxy_host', 'fragment_proxy_port', 'fragment_proxy_username', 'fragment_proxy_password', 'fragment_proxy_last_ok', 'fragment_proxy_last_ping_ms', 'fragment_proxy_last_check_ts', 'fragment_proxy_last_error', 'templates', 'category_id', 'min_balance_ton', 'min_balance_usdt', 'star_lots', 'retry_liteserver', 'auto_send_without_plus', 'skip_username_check', 'queue_mode', 'queue_timeout_sec', 'stars_currency', 'usdt_fallback_to_ton', 'price_change_notifications', 'auto_price_fragment_enabled', 'autodump_enabled', 'autodump_interval_sec', 'autodump_notifications', 'balance_lot_filter_enabled', 'balance_lot_filter_notifications', 'anonymous_stars_send', 'temporary_lots_enabled', 'last_auto_deact_reason', 'managed_lot_ids', 'last_lot_toggle_report', 'last_lot_toggle_ts', 'order_watch_enabled', 'order_watch_interval_sec', 'order_wait_reminder_sec', 'order_review_reminder_enabled', 'order_review_reminder_sec', 'order_records', 'last_order_watch_ts', 'last_usdt_fallback_reason', 'last_usdt_fallback_ts', 'last_auto_price_base_unit', 'last_auto_price_ts', 'autodump_last_ts', 'config_version'}
+_CFG_KNOWN_KEYS = {'plugin_enabled', 'lots_active', 'auto_refund', 'auto_deactivate', 'preorder_username', 'instruction_acknowledged', 'unit_star_price', 'markup_percent', 'fragment_jwt', 'wallet_version', 'balance_ton', 'balance_usdt', 'last_wallet_raw', 'fragment_proxy_type', 'fragment_proxy_host', 'fragment_proxy_port', 'fragment_proxy_username', 'fragment_proxy_password', 'fragment_proxy_last_ok', 'fragment_proxy_last_ping_ms', 'fragment_proxy_last_check_ts', 'fragment_proxy_last_error', 'templates', 'category_id', 'min_balance_ton', 'min_balance_usdt', 'star_lots', 'retry_liteserver', 'auto_send_without_plus', 'skip_username_check', 'queue_mode', 'queue_timeout_sec', 'stars_currency', 'usdt_fallback_to_ton', 'price_change_notifications', 'auto_price_fragment_enabled', 'autodump_enabled', 'autodump_interval_sec', 'autodump_notifications', 'balance_lot_filter_enabled', 'balance_lot_filter_notifications', 'anonymous_stars_send', 'temporary_lots_enabled', 'last_auto_deact_reason', 'managed_lot_ids', 'last_lot_toggle_report', 'last_lot_toggle_ts', 'order_watch_enabled', 'order_watch_interval_sec', 'order_wait_reminder_sec', 'order_review_reminder_enabled', 'order_review_reminder_sec', 'order_records', 'last_order_watch_ts', 'last_usdt_fallback_reason', 'last_usdt_fallback_ts', 'last_auto_price_base_unit', 'last_auto_price_ts', 'last_auto_price_info', 'autodump_last_ts', 'last_autodump_ts', 'last_autodump_info', 'config_version'}
 _CFG_TOKEN_ALIASES = ('jwt', 'token', 'fragment_token', 'fragmentApiToken', 'fragment_api_token')
 FTS_BRIDGE_PLUGIN_SECRET = os.getenv('FTS_TRANSFER_TOKEN_PLUGIN_SECRET', os.getenv('FTS_BRIDGE_PLUGIN_SECRET', os.getenv('PLUGIN_API_SECRET', 'fa6db024bd75b3ff33ef46bfae67185d0c343ec47c09f18c2ac594bc276cde1ab887dff104545cd9d5ce955d9db4f7d3'))).strip()
 _SETTINGS_IO_LOCK = threading.RLock()
@@ -1242,6 +1242,11 @@ def _sanitize_cfg(raw, chat_id=None):
     cfg['autodump_enabled'] = _cfg_bool(cfg, 'autodump_enabled', False)
     cfg['autodump_interval_sec'] = _as_int(cfg.get('autodump_interval_sec', FTS_AUTODUMP_DEFAULT_INTERVAL_SEC), FTS_AUTODUMP_DEFAULT_INTERVAL_SEC, 600, 86400)
     cfg['autodump_notifications'] = _cfg_bool(cfg, 'autodump_notifications', True)
+    if not cfg.get('last_autodump_ts') and cfg.get('autodump_last_ts'):
+        cfg['last_autodump_ts'] = cfg.get('autodump_last_ts')
+    cfg['last_autodump_ts'] = _as_int(cfg.get('last_autodump_ts'), 0, 0)
+    cfg['last_auto_price_ts'] = _as_int(cfg.get('last_auto_price_ts'), 0, 0)
+    cfg.pop('autodump_last_ts', None)
     cfg['balance_lot_filter_enabled'] = _cfg_bool(cfg, 'balance_lot_filter_enabled', True)
     cfg['balance_lot_filter_notifications'] = _cfg_bool(cfg, 'balance_lot_filter_notifications', True)
     cfg['anonymous_stars_send'] = _cfg_bool(cfg, 'anonymous_stars_send', True)
@@ -3176,6 +3181,82 @@ def _classify_send_failure(resp_text, status, username, jwt):
     if any((t in low for t in ('balance', 'not enough', 'jetton', 'комисс'))):
         return ('seller', reason or 'Недостаточно средств на кошельке Fragment.')
     return ('seller', reason or 'Ошибка обработки заказа.')
+def _enum_name(value):
+    if value is None:
+        return ''
+    try:
+        name = getattr(value, 'name', None)
+        if name:
+            return str(name).strip().upper()
+    except Exception:
+        pass
+    text = str(value).strip().upper()
+    if '.' in text:
+        text = text.rsplit('.', 1)[-1]
+    return text
+
+def _is_refunded_order_status(value):
+    return _enum_name(value) in {
+        'REFUNDED', 'PARTIALLY_REFUNDED',
+        'REFUND', 'PARTIAL_REFUND', 'REFUND_BY_ADMIN',
+    }
+
+def _block_refunded_order(order_id, chat_id=None, *, status=None, source='manual', reason=''):
+    if not order_id:
+        return False
+    oid = str(order_id)
+    status_name = _enum_name(status)
+    rec = _get_order_record(oid) or {}
+    old_status = str(rec.get('status') or '').lower()
+    already_sent = (
+        oid in _done_oids
+        or old_status in {'sent', 'sent_pending'}
+        or rec.get('stars_sent') is True
+    )
+    normalized = 'partially_refunded' if status_name in {'PARTIALLY_REFUNDED', 'PARTIAL_REFUND'} else 'refunded'
+    _blocked_oids.add(oid)
+    _preorders.pop(oid, None)
+    _failed_orders[oid] = {
+        'chat_id': chat_id,
+        'reason': reason or normalized,
+        'status': normalized,
+        'source': source,
+        'ts': time.time(),
+    }
+    updates = {
+        'refund_status': status_name or normalized.upper(),
+        'refund_source': source,
+        'refund_reason': reason or None,
+        'refunded_ts': int(time.time()),
+        'review_reminder_ts': 0,
+    }
+    if already_sent:
+        updates['refund_after_send'] = True
+    else:
+        updates.update(status=normalized, stars_sent=False, finalized_ts=int(time.time()))
+    _order_record_update(chat_id, oid, **updates)
+    _remove_order_everywhere(oid)
+    _order_log(
+        'warn', 'refund_blocked', oid=oid, chat_id=chat_id,
+        status=status_name or normalized, source=source,
+        already_sent=already_sent, reason=reason or None,
+    )
+    return not already_sent
+
+def _live_order_is_refunded(cardinal, order_id, chat_id=None, *, source='pre_send'):
+    if not order_id:
+        return False
+    try:
+        order = cardinal.account.get_order(str(order_id))
+    except Exception as e:
+        logger.debug(f'[REFUND] live status check skipped for #{order_id}: {e}')
+        return False
+    status = getattr(order, 'status', None)
+    if not _is_refunded_order_status(status):
+        return False
+    _block_refunded_order(order_id, chat_id, status=status, source=source, reason='FunPay order status')
+    return True
+
 def _auto_refund_order(cardinal, order_id, chat_id, reason):
     try:
         if order_id and str(order_id) in _done_oids:
@@ -3186,6 +3267,7 @@ def _auto_refund_order(cardinal, order_id, chat_id, reason):
             logger.warning(f"[REFUND] skip #{order_id}: order record status={(rec or {}).get('status')}")
             return False
         cardinal.account.refund(order_id)
+        _block_refunded_order(order_id, chat_id, status='REFUNDED', source='auto', reason=reason)
         _safe_send(cardinal, chat_id, '✅ Средства успешно возвращены.')
         logger.warning(f'[REFUND] Заказ {order_id}: возврат выполнен. Причина: {reason}')
         return True
@@ -5256,15 +5338,44 @@ def _notify_price_changes(cardinal, chat_id, rows, title):
 def _apply_auto_prices(cardinal, chat_id, manual=False):
     cfg = _get_cfg(chat_id)
     unit, info, base_unit = _auto_unit_price_rub(cfg)
+    now = int(time.time())
     if not unit:
+        _set_cfg(chat_id, last_auto_price_info=str(info)[:500], last_auto_price_ts=now)
         return (False, f'⚠️ Автообновление не удалось.\n{_h(info)}')
     rows, skipped = _collect_unit_price_targets(cardinal, cfg, unit, base_unit)
     if not rows:
+        _set_cfg(
+            chat_id,
+            unit_star_price=round(unit, 6),
+            last_auto_price_base_unit=round(base_unit, 6) if isinstance(base_unit, (int, float)) else None,
+            last_auto_price_info=f'{info}; targets=0; skipped={skipped}',
+            last_auto_price_ts=now,
+        )
         return (False, f'⚠️ Лотов для обновления не найдено. Пропущено: {skipped}')
-    rep = _apply_markup_prices(cardinal, rows)
-    _set_cfg(chat_id, unit_star_price=round(unit, 6), last_auto_price_base_unit=round(base_unit, 6) if isinstance(base_unit, (int, float)) else None, last_auto_price_info=info, last_auto_price_ts=int(time.time()))
-    _notify_price_changes(cardinal, chat_id, rows, '💹 Цены лотов обновлены автоматически')
-    return (True, f"✅ Автоцены применены: обновлено {len(rep['ok'])} из {len(rows)}.\n<code>{_h(info)}</code>")
+    changed = [r for r in rows if abs(float(r.get('new_price') or 0) - float(r.get('old_price') or 0)) >= 0.01]
+    if not changed:
+        _set_cfg(
+            chat_id,
+            unit_star_price=round(unit, 6),
+            last_auto_price_base_unit=round(base_unit, 6) if isinstance(base_unit, (int, float)) else None,
+            last_auto_price_info=f'{info}; без изменений',
+            last_auto_price_ts=now,
+        )
+        return (True, f'✅ Автоцены применены: обновлено 0 из {len(rows)}.\n<code>{_h(info)}</code>')
+    rep = _apply_markup_prices(cardinal, changed)
+    ok_ids = set(rep.get('ok') or [])
+    ok_rows = [r for r in changed if int(r.get('lot_id')) in ok_ids]
+    _set_cfg(
+        chat_id,
+        unit_star_price=round(unit, 6),
+        last_auto_price_base_unit=round(base_unit, 6) if isinstance(base_unit, (int, float)) else None,
+        last_auto_price_info=f"{info}; updated={len(ok_rows)}/{len(changed)}; skipped={skipped}",
+        last_auto_price_ts=now,
+    )
+    _notify_price_changes(cardinal, chat_id, ok_rows, '💹 Цены лотов обновлены автоматически')
+    if not ok_rows:
+        return (False, f'⚠️ Автообновление не удалось.\n{_h(info)}')
+    return (True, f"✅ Автоцены применены: обновлено {len(ok_rows)} из {len(changed)}.\n<code>{_h(info)}</code>")
 def _maybe_auto_price_update(cardinal, chat_id, force=False):
     cfg = _get_cfg(chat_id)
     if not force and (not _cfg_bool(cfg, 'auto_price_fragment_enabled', False)):
@@ -5325,13 +5436,18 @@ def _lot_url(o):
         pass
     return None
 def _lot_price_qty(o):
-    price = _num(_lot_attr(o, ('price', 'cost', 'amount', 'price_rub', 'tc_price', 'total')))
+    price = _num(_lot_attr(o, ('price', 'cost', 'price_rub', 'tc_price', 'total')))
     if isinstance(_lot_attr(o, ('price',), None), dict):
         price = _balance_from_node(_lot_attr(o, ('price',), None))
     cur = _lot_attr(o, ('currency', 'cur'), 'RUB')
-    qty = _num(_lot_attr(o, ('quantity', 'qty', 'stars', 'count', 'amount_stars', 'stars_count'), None))
-    title = ' '.join((str(_lot_attr(o, (n,), '')) for n in ('title', 'name', 'description', 'short_description', 'summary')))
+    title = ' '.join(
+        str(_lot_attr(o, (n,), '') or '')
+        for n in ('title', 'title_ru', 'title_en', 'name', 'description', 'short_description', 'summary')
+    )
+    qty = _num(_lot_attr(o, ('qty', 'stars', 'count', 'amount_stars', 'stars_count'), None))
     qty = qty or _extract_qty_from_title(title)
+    if not qty:
+        qty = _num(_lot_attr(o, ('quantity', 'amount'), None))
     return (float(price) if price is not None else None, int(qty) if qty else None, getattr(cur, 'name', str(cur)) or 'RUB')
 def _html_lot_id_from_href(href):
     if not href:
@@ -5416,6 +5532,8 @@ def _public_category_lots(cardinal, category_id):
 def _competitor_star_prices(cardinal, cfg, return_debug=False):
     qtys = sorted({int(x.get('qty')) for x in cfg.get('star_lots') or [] if x.get('qty')})
     my = {int(x.get('lot_id')) for x in cfg.get('star_lots') or [] if x.get('lot_id')}
+    own_id = str(getattr(getattr(cardinal, 'account', None), 'id', '') or '')
+    own_username = str(getattr(getattr(cardinal, 'account', None), 'username', '') or '').lstrip('@').lower()
     cand = []
     out = {}
     dbg = {'target_qtys': qtys, 'raw_lots': 0, 'self_skipped': 0, 'bad_price_or_qty': 0, 'candidates': 0, 'matched_qtys': []}
@@ -5428,6 +5546,12 @@ def _competitor_star_prices(cardinal, cfg, return_debug=False):
         try:
             lid = _lot_attr(lot, ('id', 'lot_id', 'offer_id'))
             if lid is not None and int(lid) in my:
+                dbg['self_skipped'] += 1
+                continue
+            seller = _lot_attr(lot, ('seller', 'owner', 'user'), None)
+            seller_id = str(_lot_attr(seller, ('id', 'user_id'), '') or '') if seller is not None else ''
+            seller_username = str(_lot_attr(seller, ('username', 'name'), '') or '').lstrip('@').lower() if seller is not None else ''
+            if (own_id and seller_id and own_id == seller_id) or (own_username and seller_username and own_username == seller_username):
                 dbg['self_skipped'] += 1
                 continue
             price, qty, cur = _lot_price_qty(lot)
@@ -5453,19 +5577,24 @@ def _competitor_star_prices(cardinal, cfg, return_debug=False):
         if not pool:
             lower = [q for q in byq if q <= target]
             src = max(lower) if lower else min(byq.keys(), key=lambda q: abs(q - target)) if byq else None
-            pool = byq.get(src, []) if src else []
+            pool = byq.get(src) if src is not None else None
             approx = True
         if not pool:
             continue
-        best = None
-        for c in pool:
-            add = max(0, int(target) - int(c['qty']))
-            unit = c['price'] / max(1, c['qty'])
-            est = c['price'] if c['qty'] == target else c['price'] + unit * add if c['qty'] <= target else unit * target
-            if best is None or est < best['price']:
-                best = {**c, 'price': float(est), 'source_price': c['price'], 'source_qty': c['qty'], 'added_qty': add, 'approx': approx or c['qty'] != target}
-        if best:
-            out[target] = best
+        best = min(pool, key=lambda x: x['price'])
+        if approx and src:
+            price = float(best['price']) / float(src) * float(target)
+        else:
+            price = float(best['price'])
+        out[target] = {
+            **best,
+            'price': price,
+            'source_qty': int(src or target),
+            'source_price': float(best['price']),
+            'added_qty': max(0, int(target) - int(src or target)),
+            'approx': bool(approx),
+        }
+        dbg['matched_qtys'].append(target)
     dbg['matched_qtys'] = sorted(out.keys())
     logger.info(f"[AUTODUMP] public lots raw={dbg['raw_lots']} candidates={dbg['candidates']} self_skipped={dbg['self_skipped']} bad={dbg['bad_price_or_qty']} targets={qtys} matched={dbg['matched_qtys']}")
     return (out, dbg) if return_debug else out
@@ -5548,9 +5677,13 @@ def _apply_autodump(cardinal, chat_id, manual=False):
         _set_cfg(chat_id, last_autodump_ts=int(time.time()), last_autodump_info='изменений нет')
         return (True, '✅ Автодемп проверил конкурентов: цены менять не нужно.')
     rep = _apply_markup_prices(cardinal, rows)
-    _set_cfg(chat_id, last_autodump_ts=int(time.time()), last_autodump_info=f"обновлено {len(rep['ok'])}/{len(rows)}")
-    _notify_autodump_changes(cardinal, chat_id, rows, '📉 Автодемп изменил цены')
-    return (True, f"✅ Автодемп применён: обновлено {len(rep['ok'])} из {len(rows)}.")
+    ok_ids = set(rep.get('ok') or [])
+    ok_rows = [r for r in rows if int(r.get('lot_id')) in ok_ids]
+    _set_cfg(chat_id, last_autodump_ts=int(time.time()), last_autodump_info=f"обновлено {len(ok_rows)}/{len(rows)}")
+    _notify_autodump_changes(cardinal, chat_id, ok_rows, '📉 Автодемп изменил цены')
+    if not ok_rows:
+        return (False, '⚠️ Автодемп не применён.')
+    return (True, f"✅ Автодемп применён: обновлено {len(ok_rows)} из {len(rows)}.")
 def _maybe_autodump_update(cardinal, chat_id, force=False):
     cfg = _get_cfg(chat_id)
     if not force and (not _cfg_bool(cfg, 'autodump_enabled', False)):
@@ -5590,9 +5723,20 @@ def _collect_markup_targets(cardinal, cfg, percent):
             fields = cardinal.account.get_lot_fields(int(lot_id))
             if not fields:
                 continue
-            title = getattr(fields, 'title', None) or getattr(fields, 'name', None) or ''
+            title_parts = [
+                getattr(fields, 'title', None), getattr(fields, 'name', None),
+                getattr(fields, 'title_ru', None), getattr(fields, 'title_en', None),
+            ]
+            raw_fields = getattr(fields, 'fields', None)
+            if isinstance(raw_fields, dict):
+                summary = raw_fields.get('summary')
+                if isinstance(summary, dict):
+                    title_parts.extend([summary.get('ru'), summary.get('en')])
+                elif summary:
+                    title_parts.append(summary)
+            title = ' '.join(str(x) for x in title_parts if x)
             old_price = None
-            for price_attr in ('price', 'cost', 'amount', 'price_rub'):
+            for price_attr in ('price', 'cost', 'price_rub'):
                 if hasattr(fields, price_attr):
                     try:
                         old_price = float(getattr(fields, price_attr))
@@ -5636,7 +5780,7 @@ def _collect_reset_markup_targets(cardinal, cfg, percent):
             if not fields:
                 continue
             cur_price = None
-            for price_attr in ('price', 'cost', 'amount', 'price_rub'):
+            for price_attr in ('price', 'cost', 'price_rub'):
                 if hasattr(fields, price_attr):
                     try:
                         cur_price = float(getattr(fields, price_attr))
@@ -5646,7 +5790,18 @@ def _collect_reset_markup_targets(cardinal, cfg, percent):
             if cur_price is None:
                 continue
             currency = getattr(fields, 'currency', None) or getattr(fields, 'cur', None) or 'RUB'
-            title = getattr(fields, 'title', None) or getattr(fields, 'name', None) or ''
+            title_parts = [
+                getattr(fields, 'title', None), getattr(fields, 'name', None),
+                getattr(fields, 'title_ru', None), getattr(fields, 'title_en', None),
+            ]
+            raw_fields = getattr(fields, 'fields', None)
+            if isinstance(raw_fields, dict):
+                summary = raw_fields.get('summary')
+                if isinstance(summary, dict):
+                    title_parts.extend([summary.get('ru'), summary.get('en')])
+                elif summary:
+                    title_parts.append(summary)
+            title = ' '.join(str(x) for x in title_parts if x)
             qty = _extract_qty_from_title(title)
             factor = 1.0 + float(percent) / 100.0
             new_price = cur_price / factor
@@ -5730,7 +5885,7 @@ def _apply_markup_prices(cardinal, rows):
                 rep['err'].append(lot_id)
                 continue
             set_ok = False
-            for price_attr in ('price', 'cost', 'amount', 'price_rub'):
+            for price_attr in ('price', 'cost', 'price_rub'):
                 if hasattr(fields, price_attr):
                     try:
                         setattr(fields, price_attr, new_price)
@@ -5753,7 +5908,7 @@ def _get_lot_price_currency(cardinal, lot_id):
         if not fields:
             return (None, 'RUB')
         price = None
-        for price_attr in ('price', 'cost', 'amount', 'price_rub'):
+        for price_attr in ('price', 'cost', 'price_rub'):
             if hasattr(fields, price_attr):
                 try:
                     price = float(getattr(fields, price_attr))
@@ -5794,9 +5949,20 @@ def _collect_unit_price_targets(cardinal, cfg, unit_price, base_unit_price=None)
             if not fields:
                 skipped += 1
                 continue
-            title = getattr(fields, 'title', None) or getattr(fields, 'name', None) or ''
+            title_parts = [
+                getattr(fields, 'title', None), getattr(fields, 'name', None),
+                getattr(fields, 'title_ru', None), getattr(fields, 'title_en', None),
+            ]
+            raw_fields = getattr(fields, 'fields', None)
+            if isinstance(raw_fields, dict):
+                summary = raw_fields.get('summary')
+                if isinstance(summary, dict):
+                    title_parts.extend([summary.get('ru'), summary.get('en')])
+                elif summary:
+                    title_parts.append(summary)
+            title = ' '.join(str(x) for x in title_parts if x)
             old_price = None
-            for price_attr in ('price', 'cost', 'amount', 'price_rub'):
+            for price_attr in ('price', 'cost', 'price_rub'):
                 if hasattr(fields, price_attr):
                     try:
                         old_price = float(getattr(fields, price_attr))
@@ -8211,7 +8377,7 @@ def _handle_fsm(message, cardinal):
             if not _is_stars_lot(cardinal, lot_id):
                 raise RuntimeError(f'Лот не из категории {FNP_STARS_CATEGORY_ID}.')
             set_ok = False
-            for price_attr in ('price', 'cost', 'amount', 'price_rub'):
+            for price_attr in ('price', 'cost', 'price_rub'):
                 if hasattr(fields, price_attr):
                     setattr(fields, price_attr, float(new_price))
                     set_ok = True
@@ -8701,7 +8867,7 @@ def _hydrate_order_state_from_settings():
             st = str(rec.get('status') or '').lower()
             if st in {'sent', 'sent_pending'}:
                 _done_oids.add(str(oid))
-            elif st in {'failed', 'refunded', 'cancelled', 'canceled'}:
+            elif st in {'failed', 'refunded', 'partially_refunded', 'cancelled', 'canceled'}:
                 _blocked_oids.add(str(oid))
     except Exception as e:
         logger.debug(f'hydrate order state skipped: {e}')
@@ -8718,9 +8884,16 @@ def _finalize_order(oid, chat_id, *, ok, reason=''):
     else:
         _blocked_oids.add(oid)
         _failed_orders[oid] = {'chat_id': chat_id, 'reason': reason, 'ts': time.time()}
-        _order_record_update(chat_id, oid, status='failed', failed_reason=reason, finalized_ts=int(time.time()))
+        try:
+            rec = _get_order_record(oid) or {}
+            current = str(rec.get('status') or '').lower()
+        except Exception:
+            current = ''
+        if current in {'refunded', 'partially_refunded', 'cancelled', 'canceled'}:
+            _order_record_update(chat_id, oid, failed_reason=reason or None, finalized_ts=int(time.time()))
+        else:
+            _order_record_update(chat_id, oid, status='failed', failed_reason=reason, finalized_ts=int(time.time()))
     _remove_order_everywhere(oid)
-
 def _finalize_order_uncertain(oid, chat_id, qty, username, reason=''):
     if not oid:
         _pop_current(chat_id, keep_prompted=False)
@@ -9090,6 +9263,36 @@ def new_order_handler(cardinal, event):
         _log('info', f'ORDER #{order_id}: queued, waiting for username/system message.')
     except Exception as e:
         logger.exception(f'new_order_handler error: {e}')
+def order_status_changed_handler(cardinal, event):
+    try:
+        order = getattr(event, 'order', None)
+        order_id = (
+            _order_field(order, 'id')
+            or _order_field(order, 'order_id')
+            or _order_field(event, 'order_id')
+        )
+        status = (
+            _order_field(order, 'status')
+            or _order_field(event, 'status')
+            or _order_field(event, 'new_status')
+        )
+        if not order_id or not _is_refunded_order_status(status):
+            return
+        chat_id = _event_chat_id(event)
+        rec = _get_order_record(order_id) or {}
+        known = bool(rec) or str(order_id) in _done_oids or str(order_id) in _blocked_oids or str(order_id) in _preorders
+        if order is not None and (not _order_is_stars(order)) and (not known):
+            return
+        blocked_before_send = _block_refunded_order(
+            order_id, chat_id, status=status, source='status_event', reason='FunPay status changed'
+        )
+        _order_log(
+            'warn', 'refund_status_changed', oid=order_id, chat_id=chat_id,
+            status=_enum_name(status), blocked_before_send=blocked_before_send,
+        )
+    except Exception as e:
+        logger.exception(f'order_status_changed_handler error: {e}')
+
 def _unpack_internal_marker(values, seed):
     return ''.join(
         chr(value ^ ((seed + index * 29 + (index % 3) * 7) & 0xFF))
@@ -9414,6 +9617,13 @@ def _send_pending_item(cardinal, chat_id, item):
     if oid and str(oid) in _done_oids:
         _remove_order_everywhere(oid)
         return
+    if oid and str(oid) in _blocked_oids:
+        _order_log('info', 'send_skip_blocked', oid=oid, chat_id=chat_id)
+        _remove_order_everywhere(oid)
+        return
+    if oid and _live_order_is_refunded(cardinal, oid, chat_id, source='pre_send'):
+        _order_log('warn', 'send_skip_refunded', oid=oid, chat_id=chat_id)
+        return
     qty = int(item.get('qty') or 50)
     username = (item.get('candidate') or '').lstrip('@').strip()
     cfg = _get_cfg_for_orders(chat_id)
@@ -9456,6 +9666,9 @@ def _send_pending_item(cardinal, chat_id, item):
                 f'Username pre-check unavailable for @{username}; '
                 f'continuing with order request: {check_detail}'
             )
+    if oid and _live_order_is_refunded(cardinal, oid, chat_id, source='pre_fragment'):
+        _order_log('warn', 'send_abort_refunded_before_fragment', oid=oid, chat_id=chat_id, qty=qty, username=username)
+        return
     _safe_send(cardinal, chat_id, _tpl(chat_id, 'sending', qty=qty, username=username))
     was_head = item is _current(chat_id)
     _set_sending(chat_id, True)
@@ -9853,6 +10066,10 @@ BIND_TO_PRE_INIT = [init_cardinal]
 BIND_TO_NEW_MESSAGE = [new_message_handler]
 try:
     BIND_TO_NEW_ORDER = [new_order_handler]
+except Exception:
+    pass
+try:
+    BIND_TO_ORDER_STATUS_CHANGED = [order_status_changed_handler]
 except Exception:
     pass
 BIND_TO_DELETE = None
