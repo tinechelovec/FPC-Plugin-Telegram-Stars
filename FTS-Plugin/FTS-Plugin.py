@@ -193,7 +193,7 @@ def _s64(x):
     return _b64.b64decode(x.encode()).decode('utf-8')
 
 NAME = 'FTS-Plugin'
-VERSION = '1.8.3'
+VERSION = '1.8.4'
 DESCRIPTION = 'Плагин по продаже звезд.'
 CREDITS = '@tinechelovec'
 UUID = 'fa0c2f3a-7a85-4c09-a3b2-9f3a9b8f8a75'
@@ -207,6 +207,7 @@ GITHUB_UPDATE_URL = os.getenv(
     'https://raw.githubusercontent.com/tinechelovec/FPC-Plugin-Telegram-Stars/main/FTS-Plugin/FTS-Plugin.py',
 ).strip()
 INSTRUCTION_URL = _s64('aHR0cHM6Ly90ZWxldHlwZS5pbi9AdGluZWNoZWxvdmVjL0ZUUy1QbHVnaW4=')
+ALT_INSTRUCTION_URL = 'https://github.com/tinechelovec/FPC-Plugin-Telegram-Stars/blob/main/instructions.md'
 _AUTHOR_META_AT_LOAD = {
     'CREDITS': CREDITS,
     'UUID': UUID,
@@ -3534,6 +3535,7 @@ def _first_settings_notice_text():
 def _first_settings_notice_kb():
     kb = K()
     kb.row(B('📖 Открыть инструкцию', url=INSTRUCTION_URL))
+    kb.row(B('📚 Альтернативная инструкция', url=ALT_INSTRUCTION_URL))
     kb.row(B('✅ Прочитал', callback_data=CBT_INSTRUCTION_ACK))
     kb.add(B('◀️ Назад', callback_data=CBT_HOME))
     return kb
@@ -3550,6 +3552,7 @@ def _info_kb():
     kb = K()
     kb.row(B('💬 Чат', url=GROUP_URL), B('📢 Канал', url=CHANNEL_URL))
     kb.row(B('📖 Инструкция', url=INSTRUCTION_URL))
+    kb.row(B('📚 Альтернативная инструкция', url=ALT_INSTRUCTION_URL))
     kb.row(B('👤 Мой Telegram', url=CREATOR_URL))
     kb.add(B('◀️ Назад', callback_data=CBT_HOME))
     return kb
@@ -3824,6 +3827,7 @@ def _order_settings_kb(chat_id):
     kb.row(B('🏷 Ник из заказа: ' + ('ВКЛ' if cfg.get('preorder_username', False) else 'ВЫКЛ'), callback_data=CBT_TOGGLE_PREORDER))
     kb.row(B('🔎 Проверка @username: ' + ('ВКЛ' if not cfg.get('skip_username_check', False) else 'ВЫКЛ'), callback_data=CBT_TOGGLE_USERNAME_CHECK))
     kb.row(B("⚡ Отправка без '+': " + ('ВКЛ' if cfg.get('auto_send_without_plus', False) else 'ВЫКЛ'), callback_data=CBT_TOGGLE_AUTOSEND_PLUS))
+    kb.row(B('🔍 Проверить заказы', callback_data=CBT_ORDER_WATCH_RUN))
     kb.add(B('◀️ Назад', callback_data=CBT_MINI_SETTINGS))
     return kb
 
