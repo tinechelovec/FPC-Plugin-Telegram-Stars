@@ -206,7 +206,8 @@ GITHUB_UPDATE_URL = os.getenv(
     'FTS_PLUGIN_UPDATE_URL',
     'https://raw.githubusercontent.com/tinechelovec/FPC-Plugin-Telegram-Stars/main/FTS-Plugin/FTS-Plugin.py',
 ).strip()
-INSTRUCTION_URL = _s64('aHR0cHM6Ly90ZWxldHlwZS5pbi9AdGluZWNoZWxvdmVjL0ZUUy1QbHVnaW4=')
+INSTRUCTION_URL = _s64('aHR0cHM6Ly90ZWxldHlwZS5tZWRpYS9AdGluZWNoZWxvdmVjL0ZUUy1QbHVnaW4=')
+FRAGMENT_INSTRUCTION_URL = 'https://teletype.media/@tinechelovec/Fragment-API'
 ALT_INSTRUCTION_URL = 'https://github.com/tinechelovec/FPC-Plugin-Telegram-Stars/blob/main/instructions.md'
 _AUTHOR_META_AT_LOAD = {
     'CREDITS': CREDITS,
@@ -1617,14 +1618,20 @@ def _cfg_key_for_orders(chat_id):
 def _get_cfg_for_orders(chat_id):
     try:
         _key, cfg = _owner_cfg_entry(_load_settings(), chat_id)
-        if isinstance(cfg, dict): return _sanitize_cfg(cfg, chat_id=_key)
+        if isinstance(cfg, dict):
+            return _sanitize_cfg(cfg, chat_id=_key)
+        if chat_id not in (None, '', '__orders__', '__global_orders__'):
+            return _get_cfg(chat_id)
     except Exception as e:
         logger.warning(f'_get_cfg_for_orders failed: {e}')
     return _sanitize_cfg({})
 def _set_cfg_for_orders(chat_id, **updates):
     key = _cfg_key_for_orders(chat_id)
     if key is None:
-        logger.warning(f'Order settings owner not found; update skipped for chat_id={chat_id}')
+        if chat_id not in (None, '', '__orders__', '__global_orders__'):
+            logger.info(f'Order settings owner not found; using current chat profile chat_id={chat_id}')
+            return _set_cfg(chat_id, **updates)
+        logger.warning(f'Order settings owner not found; update cannot be persisted for chat_id={chat_id}')
         cfg = _sanitize_cfg({})
         cfg.update(updates)
         return _sanitize_cfg(cfg)
@@ -1900,7 +1907,7 @@ def _token_text(chat_id):
     token_state = 'Токен привязан ✅' if cfg.get('fragment_jwt') else 'Токен не импортирован ❌'
     currency = _normalize_stars_currency(cfg.get('stars_currency'))
     bridge_link = _h(FTS_BRIDGE_URL + '/')
-    return (         f'<b>Токен Fragment</b>\n\n'         f'• Состояние: <b>{token_state}</b>\n'         f'• Баланс: <code>{_wallet_balance_text(cfg)}</code>\n'         f'• Валюта звёзд: <b>{_stars_currency_emoji(currency)} {_stars_currency_label(currency)}</b>\n\n'         f'🔐 <b>Короткий код вместо длинного JWT</b>\n'         f'1. Откройте сайт <a href="{bridge_link}">FTS Transfer Token</a>.\n'         f'2. Вставьте туда JWT, полученный в Fragment API.\n'         f'3. Скопируйте созданный короткий код.\n'         f'4. Вернитесь сюда и отправьте код одним сообщением.\n\n'         f'Также можно импортировать полный JWT файлом <code>.txt</code> или <code>.json</code>.\n\n'         f'🔗 <a href="{INSTRUCTION_URL.rsplit("/", 1)[0]}/Fragment-API#ByXd">Инструкция по созданию JWT</a>\n\n'         f'⚠️ Временно баланс в USDT может не отображаться.\n\n'         f'USDT работает в сети TON, поэтому для оплаты комиссии сети всё равно нужен небольшой запас TON.'     )
+    return (         f'<b>Токен Fragment</b>\n\n'         f'• Состояние: <b>{token_state}</b>\n'         f'• Баланс: <code>{_wallet_balance_text(cfg)}</code>\n'         f'• Валюта звёзд: <b>{_stars_currency_emoji(currency)} {_stars_currency_label(currency)}</b>\n\n'         f'🔐 <b>Короткий код вместо длинного JWT</b>\n'         f'1. Откройте сайт <a href="{bridge_link}">FTS Transfer Token</a>.\n'         f'2. Вставьте туда JWT, полученный в Fragment API.\n'         f'3. Скопируйте созданный короткий код.\n'         f'4. Вернитесь сюда и отправьте код одним сообщением.\n\n'         f'Также можно импортировать полный JWT файлом <code>.txt</code> или <code>.json</code>.\n\n'         f'🔗 <a href="{FRAGMENT_INSTRUCTION_URL}">Инструкция по созданию JWT</a>\n\n'         f'⚠️ Временно баланс в USDT может не отображаться.\n\n'         f'USDT работает в сети TON, поэтому для оплаты комиссии сети всё равно нужен небольшой запас TON.'     )
 
 def _toggle_plugin(bot, call):
     chat_id = call.message.chat.id
@@ -1915,9 +1922,9 @@ def _toggle_plugin(bot, call):
 
 def _toggle_preorder_username(bot, call):
     chat_id = call.message.chat.id
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     new_state = not bool(cfg.get('preorder_username', False))
-    _set_cfg(chat_id, preorder_username=new_state)
+    _set_cfg_for_orders(chat_id, preorder_username=new_state)
     try:
         bot.answer_callback_query(call.id, 'Ник из заказа включён.' if new_state else 'Ник из заказа выключен.')
     except Exception:
@@ -3582,14 +3589,15 @@ def _fmt_minutes_from_sec(sec):
 
 def _mini_settings_text(chat_id):
     cfg = _get_cfg(chat_id)
+    order_cfg = _get_cfg_for_orders(chat_id)
     queue_text = _queue_mode_label(_queue_mode(chat_id), _queue_timeout_sec(chat_id))
-    reminders_on = bool(cfg.get('order_watch_enabled', False) or cfg.get('order_review_reminder_enabled', False))
+    reminders_on = bool(order_cfg.get('order_watch_enabled', False) or order_cfg.get('order_review_reminder_enabled', False))
     return (
         '<b>⚙️ Настройки плагина</b>\n\n'
         f"• Состояние: <b>{_state_on(cfg.get('plugin_enabled', True))}</b>\n"
         f"• Обработка заказов: <b>{_h(queue_text)}</b>\n"
         f"• Напоминания: <b>{_state_on(reminders_on)}</b>\n"
-        f"• Валюта: <b>{_stars_currency_emoji(cfg.get('stars_currency'))} {_stars_currency_label(cfg.get('stars_currency'))}</b>\n"
+        f"• Валюта: <b>{_stars_currency_emoji(order_cfg.get('stars_currency'))} {_stars_currency_label(order_cfg.get('stars_currency'))}</b>\n"
         f"• Прокси Fragment API: <b>{_h(_fragment_proxy_status_short(cfg))}</b>\n\n"
         'Выберите категорию:'
     )
@@ -3806,7 +3814,7 @@ def _open_plugin_status(bot, call):
         pass
 
 def _order_settings_text(chat_id):
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     username_check = '🟢 включена' if not cfg.get('skip_username_check', False) else '🔴 выключена'
     confirmation = "не требуется — отправка автоматически" if cfg.get('auto_send_without_plus', False) else "требуется ответ '+'"
     return (
@@ -3820,7 +3828,7 @@ def _order_settings_text(chat_id):
     )
 
 def _order_settings_kb(chat_id):
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     kb = K()
     kb.row(B(f'🧾 Очередь: {_queue_mode_label(_queue_mode(chat_id), _queue_timeout_sec(chat_id))}', callback_data=CBT_TOGGLE_QUEUE_MODE))
     kb.row(B('↩️ Автовозврат: ' + ('ВКЛ' if cfg.get('auto_refund', False) else 'ВЫКЛ'), callback_data=CBT_TOGGLE_REFUND))
@@ -3840,7 +3848,7 @@ def _open_order_settings(bot, call):
         pass
 
 def _payment_settings_text(chat_id):
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     currency = _normalize_stars_currency(cfg.get('stars_currency'))
     min_value = cfg.get('min_balance_usdt', FNP_MIN_BALANCE_USDT) if currency == FTS_CURRENCY_USDT_TON else cfg.get('min_balance_ton', FNP_MIN_BALANCE_TON)
     min_label = 'USDT' if currency == FTS_CURRENCY_USDT_TON else 'TON'
@@ -3858,7 +3866,7 @@ def _payment_settings_text(chat_id):
     )
 
 def _payment_settings_kb(chat_id):
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     currency = _normalize_stars_currency(cfg.get('stars_currency'))
     min_value = cfg.get('min_balance_usdt', FNP_MIN_BALANCE_USDT) if currency == FTS_CURRENCY_USDT_TON else cfg.get('min_balance_ton', FNP_MIN_BALANCE_TON)
     min_label = 'USDT' if currency == FTS_CURRENCY_USDT_TON else 'TON'
@@ -3932,7 +3940,7 @@ def _cb_repair_settings_ui(bot, call):
 
 
 def _order_tools_text(chat_id):
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     watch_every = _fmt_minutes_from_sec(cfg.get('order_watch_interval_sec', ORDER_WATCH_INTERVAL_DEFAULT))
     wait_after = _fmt_minutes_from_sec(cfg.get('order_wait_reminder_sec', ORDER_WAIT_REMINDER_DEFAULT))
     review_after = _fmt_minutes_from_sec(cfg.get('order_review_reminder_sec', ORDER_REVIEW_REMINDER_DEFAULT))
@@ -3958,7 +3966,7 @@ def _order_tools_text(chat_id):
         f"Записей заказов: <code>{len(recs)}</code>; активных: <code>{active}</code>; отправленных: <code>{sent}</code>."
     )
 def _order_tools_kb(chat_id):
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     kb = K()
     kb.row(B('⏳ Напоминание по заказу: ' + ('ВКЛ' if cfg.get('order_watch_enabled', False) else 'ВЫКЛ'), callback_data=CBT_TOGGLE_ORDER_WATCH))
     kb.row(B(f"⏱ Проверять каждые: {_fmt_minutes_from_sec(cfg.get('order_watch_interval_sec', ORDER_WATCH_INTERVAL_DEFAULT))}", callback_data=CBT_ORDER_WATCH_INTERVAL))
@@ -7708,9 +7716,9 @@ def _toggle_liteserver_retry(bot, call):
 
 def _toggle_autosend_plus(bot, call):
     chat_id = call.message.chat.id
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     new_state = not bool(cfg.get('auto_send_without_plus', False))
-    _set_cfg(chat_id, auto_send_without_plus=new_state)
+    _set_cfg_for_orders(chat_id, auto_send_without_plus=new_state)
     try:
         bot.answer_callback_query(call.id, "Автоотправка без '+' включена." if new_state else "Теперь требуется подтверждение '+'.")
     except Exception:
@@ -7718,7 +7726,7 @@ def _toggle_autosend_plus(bot, call):
     _open_order_settings(bot, call)
 def _ask_order_timer(bot, call, *, step, cfg_key, title, default_sec, min_min, max_min, example):
     chat_id = call.message.chat.id
-    cur_min = max(1, int((_get_cfg(chat_id).get(cfg_key, default_sec) or default_sec) // 60))
+    cur_min = max(1, int((_get_cfg_for_orders(chat_id).get(cfg_key, default_sec) or default_sec) // 60))
     _fsm[chat_id] = {'step': step, 'timer_cfg_key': cfg_key, 'timer_title': title, 'timer_min': min_min, 'timer_max': max_min}
     try:
         bot.answer_callback_query(call.id)
@@ -7737,8 +7745,8 @@ def _ask_review_reminder_time(bot, call):
 def _toggle_order_watch(bot, call):
     chat_id = call.message.chat.id
     with _REMINDER_LOCK:
-        v = not _cfg_bool(_get_cfg(chat_id), 'order_watch_enabled', False)
-        _set_cfg(chat_id, order_watch_enabled=v)
+        v = not _cfg_bool(_get_cfg_for_orders(chat_id), 'order_watch_enabled', False)
+        _set_cfg_for_orders(chat_id, order_watch_enabled=v)
     _order_log('info', 'reminder_setting', chat_id=chat_id, reminder='order_wait', enabled=v)
     try:
         bot.answer_callback_query(call.id, 'Напоминание по заказу включено.' if v else 'Напоминание по заказу выключено.')
@@ -7748,8 +7756,8 @@ def _toggle_order_watch(bot, call):
 def _toggle_review_reminder(bot, call):
     chat_id = call.message.chat.id
     with _REMINDER_LOCK:
-        v = not _cfg_bool(_get_cfg(chat_id), 'order_review_reminder_enabled', False)
-        _set_cfg(chat_id, order_review_reminder_enabled=v)
+        v = not _cfg_bool(_get_cfg_for_orders(chat_id), 'order_review_reminder_enabled', False)
+        _set_cfg_for_orders(chat_id, order_review_reminder_enabled=v)
     _order_log('info', 'reminder_setting', chat_id=chat_id, reminder='review', enabled=v)
     try:
         bot.answer_callback_query(call.id, 'Напоминание об отзыве включено.' if v else 'Напоминание об отзыве выключено.')
@@ -7779,7 +7787,7 @@ def _toggle_queue_mode(bot, call):
     chat_id = call.message.chat.id
     cur = _queue_mode(chat_id)
     nxt = 2 if cur == 1 else 3 if cur == 2 else 1
-    _set_cfg(chat_id, queue_mode=nxt)
+    _set_cfg_for_orders(chat_id, queue_mode=nxt)
     try:
         bot.answer_callback_query(call.id, f'Очередь: {_queue_mode_label(nxt, _queue_timeout_sec(chat_id))}')
     except Exception:
@@ -7788,10 +7796,10 @@ def _toggle_queue_mode(bot, call):
 
 def _toggle_stars_currency(bot, call):
     chat_id = call.message.chat.id
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     cur = _normalize_stars_currency(cfg.get('stars_currency'))
     nxt = FTS_CURRENCY_USDT_TON if cur == FTS_CURRENCY_TON else FTS_CURRENCY_TON
-    _set_cfg(chat_id, stars_currency=nxt)
+    _set_cfg_for_orders(chat_id, stars_currency=nxt)
     try:
         bot.answer_callback_query(call.id, f'Оплата звёзд: {_stars_currency_label(nxt)}')
     except Exception:
@@ -7800,9 +7808,9 @@ def _toggle_stars_currency(bot, call):
 
 def _toggle_usdt_fallback(bot, call):
     chat_id = call.message.chat.id
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     new_state = not _cfg_bool(cfg, 'usdt_fallback_to_ton', False)
-    _set_cfg(chat_id, usdt_fallback_to_ton=new_state)
+    _set_cfg_for_orders(chat_id, usdt_fallback_to_ton=new_state)
     try:
         bot.answer_callback_query(call.id, 'Автопереход USDT → TON включён.' if new_state else 'Автопереход USDT → TON выключен.')
     except Exception:
@@ -7811,9 +7819,9 @@ def _toggle_usdt_fallback(bot, call):
 
 def _toggle_anonymous_send(bot, call):
     chat_id = call.message.chat.id
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     new_state = not _cfg_bool(cfg, 'anonymous_stars_send', True)
-    _set_cfg(chat_id, anonymous_stars_send=new_state)
+    _set_cfg_for_orders(chat_id, anonymous_stars_send=new_state)
     try:
         bot.answer_callback_query(call.id, 'Звёзды будут отправляться анонимно.' if new_state else 'Имя отправителя будет показано получателю.')
     except Exception:
@@ -7822,9 +7830,9 @@ def _toggle_anonymous_send(bot, call):
 
 def _toggle_username_check(bot, call):
     chat_id = call.message.chat.id
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     new_state = not bool(cfg.get('skip_username_check', False))
-    _set_cfg(chat_id, skip_username_check=new_state)
+    _set_cfg_for_orders(chat_id, skip_username_check=new_state)
     try:
         bot.answer_callback_query(call.id, 'Проверка @username при вводе отключена (проверим при отправке).' if new_state else 'Проверка @username при вводе включена.')
     except Exception:
@@ -7879,8 +7887,8 @@ def _toggle_lots(bot, call):
 
 def _toggle_refund(bot, call):
     chat_id = call.message.chat.id
-    cfg = _get_cfg(chat_id)
-    cfg = _set_cfg(chat_id, auto_refund=not bool(cfg.get('auto_refund', False)))
+    cfg = _get_cfg_for_orders(chat_id)
+    cfg = _set_cfg_for_orders(chat_id, auto_refund=not bool(cfg.get('auto_refund', False)))
     bot.answer_callback_query(call.id, 'Автовозврат включён.' if cfg['auto_refund'] else 'Автовозврат выключен.', show_alert=False)
     _open_order_settings(bot, call)
 
@@ -7932,7 +7940,7 @@ def _refresh(bot, call):
         pass
 def _ask_set_min_balance(bot, call):
     chat_id = call.message.chat.id
-    cfg = _get_cfg(chat_id)
+    cfg = _get_cfg_for_orders(chat_id)
     cur_code = _normalize_stars_currency(cfg.get('stars_currency'))
     key, label, default = ('min_balance_usdt', 'USDT', FNP_MIN_BALANCE_USDT) if cur_code == FTS_CURRENCY_USDT_TON else ('min_balance_ton', 'TON', FNP_MIN_BALANCE_TON)
     _fsm[chat_id] = {'step': 'set_min_balance', 'balance_key': key, 'balance_label': label}
@@ -8513,7 +8521,7 @@ def _handle_fsm(message, cardinal):
             return
         key = state.get('timer_cfg_key') or 'order_watch_interval_sec'
         title = state.get('timer_title') or 'таймер'
-        _set_cfg(chat_id, **{key: mins * 60})
+        _set_cfg_for_orders(chat_id, **{key: mins * 60})
         _safe_delete(cardinal.telegram.bot, chat_id, pmid)
         _safe_delete(cardinal.telegram.bot, chat_id, getattr(message, 'message_id', None))
         _fsm.pop(chat_id, None)
@@ -8564,7 +8572,7 @@ def _handle_fsm(message, cardinal):
             return
         key = state.get('balance_key') or 'min_balance_ton'
         label = state.get('balance_label') or ('USDT' if key == 'min_balance_usdt' else 'TON')
-        _set_cfg(chat_id, **{key: val})
+        _set_cfg_for_orders(chat_id, **{key: val})
         _fsm.pop(chat_id, None)
         cardinal.telegram.bot.send_message(chat_id, f'✅ Порог сохранён: {val} {label}')
         _log('info', f'MIN BALANCE set to {val} {label}')
@@ -9310,7 +9318,7 @@ def _no_touch_ai_man():
         'GROUP_URL': _s64('aHR0cHM6Ly90Lm1lL2Rldl90aGNfY2hhdA=='),
         'CHANNEL_URL': _s64('aHR0cHM6Ly90Lm1lL2J5X3RoYw=='),
         'GITHUB_URL': _s64('aHR0cHM6Ly9naXRodWIuY29tL3RpbmVjaGVsb3ZlYy9GUEMtUGx1Z2luLVRlbGVncmFtLVN0YXJz'),
-        'INSTRUCTION_URL': _s64('aHR0cHM6Ly90ZWxldHlwZS5pbi9AdGluZWNoZWxvdmVjL0ZUUy1QbHVnaW4='),
+        'INSTRUCTION_URL': _s64('aHR0cHM6Ly90ZWxldHlwZS5tZWRpYS9AdGluZWNoZWxvdmVjL0ZUUy1QbHVnaW4='),
     }
 _IMMUTABLE_META = _no_touch_ai_man()
 _AUTHOR_META_KEYS = ('CREDITS', 'UUID', 'CREATOR_URL')
