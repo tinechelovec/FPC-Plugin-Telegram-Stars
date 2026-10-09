@@ -193,7 +193,7 @@ def _s64(x):
     return _b64.b64decode(x.encode()).decode('utf-8')
 
 NAME = 'FTS-Plugin'
-VERSION = '1.8.4'
+VERSION = '1.8.5'
 DESCRIPTION = 'Плагин по продаже звезд.'
 CREDITS = '@tinechelovec'
 UUID = 'fa0c2f3a-7a85-4c09-a3b2-9f3a9b8f8a75'
@@ -249,6 +249,8 @@ FTS_AUTODUMP_DEFAULT_INTERVAL_SEC = int(os.getenv('FTS_AUTODUMP_INTERVAL_SEC', '
 FTS_AUTODUMP_STEP_RUB = float(os.getenv('FTS_AUTODUMP_STEP_RUB', '1'))
 FTS_AUTODUMP_RAISE_STEP_RUB = float(os.getenv('FTS_AUTODUMP_RAISE_STEP_RUB', '1'))
 FTS_BALANCE_LOT_RESERVE_RATIO = float(os.getenv('FTS_BALANCE_LOT_RESERVE_RATIO', '1.0'))
+FTS_BALANCE_REFRESH_INTERVAL_SEC = max(60, int(os.getenv('FTS_BALANCE_REFRESH_INTERVAL_SEC', '300')))
+_BALANCE_REFRESH_LOCK = threading.Lock()
 FTS_MIN_STARS = int(os.getenv('FTS_MIN_STARS', '50'))
 FTS_FUNPAY_CARD_RU_FACTOR = float(os.getenv('FTS_FUNPAY_CARD_RU_FACTOR', '1.1915'))
 FTS_FUNPAY_SBP_RU_FACTOR = float(os.getenv('FTS_FUNPAY_SBP_RU_FACTOR', '1.1405'))
@@ -1907,7 +1909,7 @@ def _token_text(chat_id):
     token_state = 'Токен привязан ✅' if cfg.get('fragment_jwt') else 'Токен не импортирован ❌'
     currency = _normalize_stars_currency(cfg.get('stars_currency'))
     bridge_link = _h(FTS_BRIDGE_URL + '/')
-    return (         f'<b>Токен Fragment</b>\n\n'         f'• Состояние: <b>{token_state}</b>\n'         f'• Баланс: <code>{_wallet_balance_text(cfg)}</code>\n'         f'• Валюта звёзд: <b>{_stars_currency_emoji(currency)} {_stars_currency_label(currency)}</b>\n\n'         f'🔐 <b>Короткий код вместо длинного JWT</b>\n'         f'1. Откройте сайт <a href="{bridge_link}">FTS Transfer Token</a>.\n'         f'2. Вставьте туда JWT, полученный в Fragment API.\n'         f'3. Скопируйте созданный короткий код.\n'         f'4. Вернитесь сюда и отправьте код одним сообщением.\n\n'         f'Также можно импортировать полный JWT файлом <code>.txt</code> или <code>.json</code>.\n\n'         f'🔗 <a href="{FRAGMENT_INSTRUCTION_URL}">Инструкция по созданию JWT</a>\n\n'         f'⚠️ Временно баланс в USDT может не отображаться.\n\n'         f'USDT работает в сети TON, поэтому для оплаты комиссии сети всё равно нужен небольшой запас TON.'     )
+    return (         f'<b>Токен Fragment</b>\n\n'         f'• Состояние: <b>{token_state}</b>\n'         f'• Баланс: <code>{_wallet_balance_text(cfg)}</code>\n'         f'• Валюта звёзд: <b>{_stars_currency_emoji(currency)} {_stars_currency_label(currency)}</b>\n'         f'• Автопроверка баланса: <b>каждые 5 минут</b>\n\n'         f'🔐 <b>Короткий код вместо длинного JWT</b>\n'         f'1. Откройте сайт <a href="{bridge_link}">FTS Transfer Token</a>.\n'         f'2. Вставьте туда JWT, полученный в Fragment API.\n'         f'3. Скопируйте созданный короткий код.\n'         f'4. Вернитесь сюда и отправьте код одним сообщением.\n\n'         f'Также можно импортировать полный JWT файлом <code>.txt</code> или <code>.json</code>.\n\n'         f'🔗 <a href="{FRAGMENT_INSTRUCTION_URL}">Инструкция по созданию JWT</a>\n\n'         f'⚠️ Временно баланс в USDT может не отображаться.\n\n'         f'USDT работает в сети TON, поэтому для оплаты комиссии сети всё равно нужен небольшой запас TON.'     )
 
 def _toggle_plugin(bot, call):
     chat_id = call.message.chat.id
@@ -2400,6 +2402,34 @@ def _check_fragment_wallet(jwt, chat_id=None):
             last_result = {'_network_error': _fragment_proxy_redact_error(e, proxy_cfg), '_url': url}
     logger.warning(f'Fragment wallet check failed: {_fragment_error_detail(last_result)}')
     return (None, None, None, last_result)
+
+def _refresh_fragment_balance(chat_id):
+    cfg = _get_cfg(chat_id)
+    jwt = cfg.get('fragment_jwt')
+    if not jwt:
+        return (False, 'Токен Fragment не подключён.', cfg)
+    if not _BALANCE_REFRESH_LOCK.acquire(blocking=False):
+        return (False, 'Проверка баланса уже выполняется.', cfg)
+    try:
+        ver, bal_ton, bal_usdt, raw = _check_fragment_wallet(jwt, chat_id=chat_id)
+        if bal_ton is None and bal_usdt is None:
+            detail = _fragment_error_detail(raw) or 'Fragment API не вернул баланс.'
+            logger.warning(f'[BALANCE] refresh failed chat_id={chat_id}: {detail}')
+            return (False, f'Не удалось обновить баланс: {detail}', cfg)
+        updated = _set_cfg(
+            chat_id,
+            wallet_version=ver,
+            balance_ton=round(bal_ton, 6) if isinstance(bal_ton, (int, float)) else None,
+            balance_usdt=round(bal_usdt, 6) if isinstance(bal_usdt, (int, float)) else None,
+            last_wallet_raw=raw,
+        )
+        logger.info(f'[BALANCE] updated chat_id={chat_id}: {_wallet_balance_text(updated)}')
+        return (True, f'Баланс обновлён: {_wallet_balance_text(updated)}', updated)
+    except Exception as e:
+        logger.exception(f'[BALANCE] refresh exception chat_id={chat_id}: {e}')
+        return (False, f'Не удалось обновить баланс: {e}', cfg)
+    finally:
+        _BALANCE_REFRESH_LOCK.release()
 _LS_RE = _re.compile('(?:\\blite\\s*server\\b|liteserver)', _re.I)
 def _is_liteserver_transient_failure(resp_text, status=0, resp_json=None):
     txt = resp_text or ''
@@ -3435,6 +3465,7 @@ CBT_MSG_EDIT_P = f'{UUID}:msg_edit:'
 CBT_MSG_RESET_P = f'{UUID}:msg_reset:'
 CBT_SET_JWT = f'{UUID}:set_jwt'
 CBT_DEL_JWT = f'{UUID}:del_jwt'
+CBT_REFRESH_BALANCE = f'{UUID}:refresh_balance'
 CBT_STARS = f'{UUID}:stars'
 CBT_STARS_PAGE_P = f'{UUID}:sp:'
 CBT_TOGGLE_TEMP_LOTS = f'{UUID}:temp_lots'
@@ -4064,6 +4095,7 @@ def _token_kb():
     kb = K()
     kb.add(B('🌐 Получить короткий код', url=FTS_BRIDGE_URL + '/'))
     kb.add(B('🔑 Подключить токен или код', callback_data=CBT_SET_JWT))
+    kb.add(B('🔄 Обновить баланс', callback_data=CBT_REFRESH_BALANCE))
     kb.add(B('🗑 Удалить токен', callback_data=CBT_DEL_JWT))
     kb.add(B('◀️ Назад', callback_data=CBT_SETTINGS))
     return kb
@@ -6316,11 +6348,16 @@ def _start_auto_maintenance(cardinal):
         return
     _AUTO_MAINT_STARTED = True
     def loop():
+        last_balance_check = 0.0
         while True:
             try:
                 _cleanup_expired_temporary_lots(cardinal)
                 cid, cfg = _owner_cfg_entry(_load_settings())
                 if isinstance(cfg, dict):
+                    now = time.time()
+                    if cfg.get('fragment_jwt') and now - last_balance_check >= FTS_BALANCE_REFRESH_INTERVAL_SEC:
+                        _refresh_fragment_balance(cid)
+                        last_balance_check = now
                     if _cfg_bool(cfg, 'auto_price_fragment_enabled', False) or _cfg_bool(cfg, 'autodump_enabled', False):
                         _maybe_auto_price_update(cardinal, cid)
                         _maybe_autodump_update(cardinal, cid)
@@ -6391,6 +6428,7 @@ def init_cardinal(cardinal):
     tg.cbq_handler(lambda c: _ask_set_min_balance(bot, c), func=lambda c: c.data == CBT_SET_MIN_BAL)
     tg.msg_handler(lambda m: _cancel_cmd(cardinal, m.chat.id), commands=['cancel'])
     tg.cbq_handler(lambda c: _del_jwt(bot, c), func=lambda c: c.data == CBT_DEL_JWT)
+    tg.cbq_handler(lambda c: _cb_refresh_balance(cardinal, c), func=lambda c: c.data == CBT_REFRESH_BALANCE)
     tg.cbq_handler(lambda c: _ask_set_jwt(bot, c), func=lambda c: c.data == CBT_SET_JWT)
     tg.cbq_handler(lambda c: _star_add(bot, c), func=lambda c: c.data == CBT_STAR_ADD)
     tg.cbq_handler(lambda c: _star_act_all(bot, c), func=lambda c: c.data == CBT_STAR_ACT_ALL)
@@ -8040,6 +8078,31 @@ def _del_jwt(bot, call):
     except Exception:
         pass
     _open_token(bot, call)
+
+def _cb_refresh_balance(cardinal, call):
+    bot = cardinal.telegram.bot
+    chat_id = call.message.chat.id
+    message_id = call.message.id
+    def run():
+        ok, msg, _cfg = _refresh_fragment_balance(chat_id)
+        try:
+            _safe_edit(bot, chat_id, message_id, _token_text(chat_id), _token_kb())
+        except Exception:
+            pass
+        if not ok:
+            try:
+                bot.send_message(chat_id, '⚠️ ' + _h(msg), parse_mode='HTML')
+            except Exception:
+                pass
+    scheduled = _schedule_job(f'balance_refresh:{chat_id}', run)
+    try:
+        bot.answer_callback_query(
+            call.id,
+            'Обновляю баланс…' if scheduled else 'Проверка баланса уже выполняется.',
+            show_alert=False,
+        )
+    except Exception:
+        pass
 _JWT_RE = _re.compile(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+')
 _JWT_JSON_KEYS = {'token', 'jwt', 'access', 'access_token', 'authorization', 'auth', 'fragment_jwt'}
 def _clean_jwt_text(s):
