@@ -193,7 +193,7 @@ def _s64(x):
     return _b64.b64decode(x.encode()).decode('utf-8')
 
 NAME = 'FTS-Plugin'
-VERSION = '1.8.5'
+VERSION = '1.8.6'
 DESCRIPTION = 'Плагин по продаже звезд.'
 CREDITS = '@tinechelovec'
 UUID = 'fa0c2f3a-7a85-4c09-a3b2-9f3a9b8f8a75'
@@ -249,6 +249,7 @@ FTS_AUTODUMP_DEFAULT_INTERVAL_SEC = int(os.getenv('FTS_AUTODUMP_INTERVAL_SEC', '
 FTS_AUTODUMP_STEP_RUB = float(os.getenv('FTS_AUTODUMP_STEP_RUB', '1'))
 FTS_AUTODUMP_RAISE_STEP_RUB = float(os.getenv('FTS_AUTODUMP_RAISE_STEP_RUB', '1'))
 FTS_BALANCE_LOT_RESERVE_RATIO = float(os.getenv('FTS_BALANCE_LOT_RESERVE_RATIO', '1.0'))
+FTS_TON_GAS_RESERVE = max(0.0, float(os.getenv('FTS_TON_GAS_RESERVE', '0.05')))
 FTS_BALANCE_REFRESH_INTERVAL_SEC = max(60, int(os.getenv('FTS_BALANCE_REFRESH_INTERVAL_SEC', '300')))
 _BALANCE_REFRESH_LOCK = threading.Lock()
 FTS_MIN_STARS = int(os.getenv('FTS_MIN_STARS', '50'))
@@ -3319,7 +3320,7 @@ def _coin_unit_for_balance(cfg, cur):
     unit = _fragment_unit_price(data, cur) if data is not None else None
     if unit:
         return (float(unit), f'Fragment Prices: {unit:g} {_stars_currency_label(cur)} за 1⭐')
-    rates = _tonapi_rates_rub()
+    rates = _tonapi_rates_rub(cfg=cfg)
     rate = rates.get('usdt' if cur == FTS_CURRENCY_USDT_TON else 'ton')
     rub = _num(cfg.get('last_auto_price_base_unit') or cfg.get('unit_star_price'))
     if rub and rate:
@@ -3344,7 +3345,8 @@ def _apply_balance_lot_filter(cardinal, chat_id, cfg, bal_ton=None, bal_usdt=Non
     unit, info = _coin_unit_for_balance(cfg, cur)
     if not unit:
         return (False, 'Не удалось посчитать стоимость лотов: ' + info)
-    avail = max(0.0, float(bal) * max(0.0, min(1.0, float(FTS_BALANCE_LOT_RESERVE_RATIO))))
+    gas_reserve = FTS_TON_GAS_RESERVE if cur == FTS_CURRENCY_TON else 0.0
+    avail = max(0.0, float(bal) * max(0.0, min(1.0, float(FTS_BALANCE_LOT_RESERVE_RATIO))) - gas_reserve)
     items = cfg.get('star_lots') or []
     rows = []
     changed = False
@@ -3358,13 +3360,15 @@ def _apply_balance_lot_filter(cardinal, chat_id, cfg, bal_ton=None, bal_usdt=Non
             filtered = bool(it.get('balance_filtered'))
             want = ok and (was or filtered or bool(cfg.get('lots_active')))
             it['balance_required_' + ('usdt' if cur == FTS_CURRENCY_USDT_TON else 'ton')] = round(need, 6)
-            if not ok and was:
+            if not ok and (was or not filtered):
                 state_ok = _deactivate_lot(cardinal, lid, trusted=True)
                 if state_ok:
-                    it['active'] = False
-                    it['balance_filtered'] = True
-                    changed = True
-                    rows.append({'qty': qty, 'lot_id': lid, 'need': need, 'active': False})
+                    if was or not filtered:
+                        it['active'] = False
+                        it['balance_filtered'] = True
+                        changed = True
+                        if was:
+                            rows.append({'qty': qty, 'lot_id': lid, 'need': need, 'active': False})
                 else:
                     logger.warning(f'[BALANCE] failed to deactivate lot={lid}; local state was not changed')
             elif want and filtered and (not was):
@@ -3380,7 +3384,7 @@ def _apply_balance_lot_filter(cardinal, chat_id, cfg, bal_ton=None, bal_usdt=Non
             logger.debug(f'balance lot filter skip: {e}')
     if changed:
         _set_cfg(chat_id, star_lots=items, lots_active=any((x.get('active') for x in items)), managed_lot_ids=_merge_lot_ids(_managed_lot_ids_from_cfg(cfg), [x.get('lot_id') for x in items]), last_balance_filter_info=f'баланс {float(bal):g} {_stars_currency_label(cur)}, 1⭐≈{float(unit):g}', last_balance_filter_ts=int(time.time()))
-        if _cfg_bool(cfg, 'balance_lot_filter_notifications', True):
+        if rows and _cfg_bool(cfg, 'balance_lot_filter_notifications', True):
             try:
                 cardinal.telegram.bot.send_message(chat_id, _balance_filter_msg(rows, cur, float(bal), float(unit)), parse_mode='HTML')
             except Exception as e:
@@ -3388,37 +3392,18 @@ def _apply_balance_lot_filter(cardinal, chat_id, cfg, bal_ton=None, bal_usdt=Non
         return (True, f'Фильтр применён: изменено {len(rows)} лот(ов). {info}')
     _set_cfg(chat_id, last_balance_filter_info=f'изменений нет; баланс {float(bal):g} {_stars_currency_label(cur)}, 1⭐≈{float(unit):g}', last_balance_filter_ts=int(time.time()))
     return (True, 'Фильтр проверил лоты: менять нечего. ' + info)
-def _maybe_auto_deactivate(cardinal, cfg, chat_id=None):
-    jwt = cfg.get('fragment_jwt')
-    ver, bal_ton, bal_usdt, _raw = _check_fragment_wallet(jwt, chat_id=chat_id) if jwt else (None, None, None, None)
-    if bal_ton is None and bal_usdt is None:
-        logger.warning('[BALANCE] Не удалось получить баланс Fragment.')
-        return
-    owner_chat = _cfg_key_for_orders(chat_id) if chat_id is not None else '__orders__'
-    if jwt:
-        try:
-            _set_cfg(owner_chat, wallet_version=ver, balance_ton=round(bal_ton, 6) if isinstance(bal_ton, (int, float)) else None, balance_usdt=round(bal_usdt, 6) if isinstance(bal_usdt, (int, float)) else None, last_wallet_raw=_raw)
-        except Exception:
-            pass
-    try:
-        if cardinal is not None and chat_id is not None:
-            _maybe_auto_price_update(cardinal, chat_id)
-            _maybe_autodump_update(cardinal, chat_id)
-    except Exception as e:
-        logger.debug(f'auto price update skipped: {e}')
-    try:
-        if cardinal is not None and chat_id is not None:
-            _apply_balance_lot_filter(cardinal, owner_chat, _get_cfg(owner_chat), bal_ton, bal_usdt)
-    except Exception as e:
-        logger.debug(f'balance lot filter skipped: {e}')
+def _enforce_min_balance_deactivation(cardinal, owner_chat, cfg, bal_ton=None, bal_usdt=None):
+    if cardinal is None or not isinstance(cfg, dict):
+        return False
     cur = _normalize_stars_currency(cfg.get('stars_currency'))
     if cur == FTS_CURRENCY_USDT_TON:
-        thr_usdt = float(cfg.get('min_balance_usdt') or FNP_MIN_BALANCE_USDT)
-        if _cfg_bool(cfg, 'usdt_fallback_to_ton', False) and isinstance(bal_usdt, (int, float)) and (bal_usdt < thr_usdt):
+        raw_thr = cfg.get('min_balance_usdt')
+        thr_usdt = float(FNP_MIN_BALANCE_USDT if raw_thr is None else raw_thr)
+        if _cfg_bool(cfg, 'usdt_fallback_to_ton', False) and isinstance(bal_usdt, (int, float)) and thr_usdt > 0 and (bal_usdt < thr_usdt):
             _set_cfg_for_orders(owner_chat, stars_currency=FTS_CURRENCY_TON, last_usdt_fallback_reason=f'USDT balance {bal_usdt} < {thr_usdt}')
             logger.warning(f'[USDT->TON] USDT balance {bal_usdt} < {thr_usdt}, switched stars currency to TON.')
-            return
-        if isinstance(bal_usdt, (int, float)) and bal_usdt < thr_usdt and cfg.get('auto_deactivate', False):
+            return True
+        if isinstance(bal_usdt, (int, float)) and thr_usdt > 0 and bal_usdt < thr_usdt and cfg.get('auto_deactivate', True):
             cat_id = FNP_STARS_CATEGORY_ID
             items = cfg.get('star_lots') or []
             known_ids = _managed_lot_ids_from_cfg(cfg)
@@ -3427,12 +3412,15 @@ def _maybe_auto_deactivate(cardinal, cfg, chat_id=None):
             for it in items:
                 if int(it.get('lot_id') or 0) in ok_ids:
                     it['active'] = False
+                    it['balance_filtered'] = True
             managed_ids = _merge_lot_ids(known_ids, _ids_from_report(rep))
             _set_cfg(owner_chat, lots_active=any((bool(x.get('active')) for x in items)), star_lots=items, managed_lot_ids=managed_ids, last_auto_deact_reason=f'Баланс {bal_usdt} USDT < порога {thr_usdt}', last_lot_toggle_report=f'auto_deactivate_usdt: {_lot_report_short(rep)}', last_lot_toggle_ts=int(time.time()))
             logger.warning(f'[AUTODEACT] USDT balance {bal_usdt} < {thr_usdt}. Выключены лоты категории {cat_id}. Managed={managed_ids}. Report={rep}')
-        return
-    thr = float(cfg.get('min_balance_ton') or FNP_MIN_BALANCE_TON)
-    if bal_ton is not None and bal_ton < thr and cfg.get('auto_deactivate', False):
+            return True
+        return False
+    raw_thr = cfg.get('min_balance_ton')
+    thr = float(FNP_MIN_BALANCE_TON if raw_thr is None else raw_thr)
+    if isinstance(bal_ton, (int, float)) and thr > 0 and bal_ton < thr and cfg.get('auto_deactivate', True):
         cat_id = FNP_STARS_CATEGORY_ID
         items = cfg.get('star_lots') or []
         known_ids = _managed_lot_ids_from_cfg(cfg)
@@ -3441,9 +3429,38 @@ def _maybe_auto_deactivate(cardinal, cfg, chat_id=None):
         for it in items:
             if int(it.get('lot_id') or 0) in ok_ids:
                 it['active'] = False
+                it['balance_filtered'] = True
         managed_ids = _merge_lot_ids(known_ids, _ids_from_report(rep))
         _set_cfg(owner_chat, lots_active=any((bool(x.get('active')) for x in items)), star_lots=items, managed_lot_ids=managed_ids, last_auto_deact_reason=f'Баланс {bal_ton} TON < порога {thr}', last_lot_toggle_report=f'auto_deactivate_ton: {_lot_report_short(rep)}', last_lot_toggle_ts=int(time.time()))
         logger.warning(f'[AUTODEACT] Баланс {bal_ton} TON < {thr}. Выключены лоты категории {cat_id}. Managed={managed_ids}. Report={rep}')
+        return True
+    return False
+def _maybe_auto_deactivate(cardinal, cfg, chat_id=None):
+    owner_chat = _cfg_key_for_orders(chat_id) if chat_id is not None else '__orders__'
+    owner_cfg = _get_cfg(owner_chat) if isinstance(owner_chat, int) or (str(owner_chat).lstrip('-').isdigit()) else cfg
+    jwt = (owner_cfg or cfg or {}).get('fragment_jwt')
+    ver, bal_ton, bal_usdt, _raw = _check_fragment_wallet(jwt, chat_id=owner_chat) if jwt else (None, None, None, None)
+    if bal_ton is None and bal_usdt is None:
+        logger.warning('[BALANCE] Не удалось получить баланс Fragment.')
+        return
+    if jwt:
+        try:
+            _set_cfg(owner_chat, wallet_version=ver, balance_ton=round(bal_ton, 6) if isinstance(bal_ton, (int, float)) else None, balance_usdt=round(bal_usdt, 6) if isinstance(bal_usdt, (int, float)) else None, last_wallet_raw=_raw)
+        except Exception:
+            pass
+    fresh_cfg = _get_cfg(owner_chat)
+    try:
+        if cardinal is not None:
+            _maybe_auto_price_update(cardinal, owner_chat)
+            _maybe_autodump_update(cardinal, owner_chat)
+    except Exception as e:
+        logger.debug(f'auto price update skipped: {e}')
+    try:
+        if cardinal is not None:
+            _apply_balance_lot_filter(cardinal, owner_chat, fresh_cfg, bal_ton, bal_usdt)
+    except Exception as e:
+        logger.debug(f'balance lot filter skipped: {e}')
+    _enforce_min_balance_deactivation(cardinal, owner_chat, _get_cfg(owner_chat), bal_ton, bal_usdt)
 CBT_HOME = f'{UUID}:home'
 CBT_SETTINGS = f'{UUID}:settings'
 CBT_INFO = f'{UUID}:info'
@@ -4521,28 +4538,82 @@ def _fragment_unit_price(data, currency):
             if unit > 0 and (best is None or unit < best):
                 best = unit
     return best
-def _tonapi_rates_rub():
-    hdr = {'Accept': 'application/json'}
-    if TONAPI_KEY:
-        hdr['Authorization'] = f'Bearer {TONAPI_KEY}'
+_TONAPI_RATES_CACHE = {'ts': 0.0, 'rates': {}}
+_TONAPI_RATES_LOCK = threading.Lock()
+_TONAPI_USDT_JETTON = 'EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs'
+_STONFI_TON_ASSET_URL = 'https://api.ston.fi/v1/assets/EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c'
+
+def _tonapi_rates_rub(cfg=None, force=False):
+    now = time.time()
+    with _TONAPI_RATES_LOCK:
+        cached = dict(_TONAPI_RATES_CACHE.get('rates') or {})
+        cached_ts = float(_TONAPI_RATES_CACHE.get('ts') or 0.0)
+    if not force and cached.get('ton') and cached.get('usdt') and (now - cached_ts < 60.0):
+        return cached
+
+    api_key = str(os.getenv('FTS_TONAPI_KEY', '') or TONAPI_KEY or '').strip()
+    hdr = {
+        'Accept': 'application/json',
+        'User-Agent': f'FTS-Plugin/{VERSION}',
+    }
+    if api_key:
+        hdr['Authorization'] = f'Bearer {api_key}'
+
+    proxy_kw_list = []
+    if isinstance(cfg, dict):
+        try:
+            pk = _fragment_proxy_kwargs(cfg=cfg)
+            if pk:
+                proxy_kw_list.append(pk)
+        except Exception:
+            pass
+    proxy_kw_list.append({})
+
+    def _http_get_json(url, params=None, headers=None, timeout=12):
+        req_hdr = headers or {'Accept': 'application/json', 'User-Agent': f'FTS-Plugin/{VERSION}'}
+        last_status = 0
+        for pkw in proxy_kw_list:
+            try:
+                r = _HTTP.get(url, params=params, headers=req_hdr, timeout=timeout, **pkw)
+                last_status = r.status_code
+                if r.status_code == 429:
+                    return (429, None)
+                if r.status_code < 400:
+                    return (r.status_code, r.json())
+            except Exception as e:
+                logger.debug(f'rate fetch failed {url}: {e}')
+        return (last_status, None)
+
     out = {'ton': None, 'usdt': None}
+    ton_usd_holder = {'v': None}
+    usd_rub_holder = {'v': None, 'checked': False}
+
     def val(x):
         n = _num(x)
         return float(n) if n is not None and n > 0 else None
+
     def usd_rub():
-        for url, params, path in (('https://api.coingecko.com/api/v3/simple/price', {'ids': 'tether', 'vs_currencies': 'rub'}, ('tether', 'rub')), ('https://open.er-api.com/v6/latest/USD', None, ('rates', 'RUB'))):
-            try:
-                r = _HTTP.get(url, params=params, headers={'Accept': 'application/json'}, timeout=10)
-                data = r.json()
-                cur = data
-                for k in path:
-                    cur = cur.get(k) if isinstance(cur, dict) else None
-                n = val(cur)
-                if n:
-                    return n
-            except Exception:
-                pass
+        if usd_rub_holder['checked']:
+            return usd_rub_holder['v']
+        usd_rub_holder['checked'] = True
+        sources = (
+            ('https://www.cbr-xml-daily.ru/daily_json.js', None, ('Valute', 'USD', 'Value')),
+            ('https://open.er-api.com/v6/latest/USD', None, ('rates', 'RUB')),
+            ('https://api.coingecko.com/api/v3/simple/price', {'ids': 'tether', 'vs_currencies': 'rub'}, ('tether', 'rub')),
+        )
+        for url, params, path in sources:
+            st, data = _http_get_json(url, params=params, timeout=10)
+            if not isinstance(data, dict):
+                continue
+            cur = data
+            for k in path:
+                cur = cur.get(k) if isinstance(cur, dict) else None
+            n = val(cur)
+            if n:
+                usd_rub_holder['v'] = n
+                return n
         return None
+
     def from_rates(data, aliases):
         rr = data.get('rates') if isinstance(data, dict) else None
         if isinstance(rr, dict):
@@ -4554,32 +4625,73 @@ def _tonapi_rates_rub():
                 if isinstance(prices, dict):
                     rub = val(prices.get('RUB') or prices.get('rub') or prices.get('RUR') or prices.get('rur'))
                     usd = val(prices.get('USD') or prices.get('usd'))
+                    if 'ton' in aliases and usd and not ton_usd_holder['v']:
+                        ton_usd_holder['v'] = usd
                     if rub:
                         return rub
-                    ur = usd_rub()
-                    if usd and ur:
-                        return usd * ur
+                    if usd:
+                        ur = usd_rub()
+                        if ur:
+                            return usd * ur
         return None
-    for tokens in (f'{TONAPI_TON_TOKEN},{TONAPI_USDT_TOKEN}', 'ton', TONAPI_TON_TOKEN, TONAPI_USDT_TOKEN):
-        try:
-            r = _HTTP.get(TONAPI_RATES_URL, params={'tokens': tokens, 'currencies': 'rub,usd'}, headers=hdr, timeout=15)
-            if r.status_code >= 400:
-                continue
-            data = r.json()
-            out['ton'] = out['ton'] or from_rates(data, ('ton', 'toncoin'))
-            out['usdt'] = out['usdt'] or from_rates(data, ('usdt', 'tether'))
-        except Exception as e:
-            logger.debug(f'TonAPI rates attempt failed: {e}')
+
+    primary_tokens = f'{TONAPI_TON_TOKEN},{TONAPI_USDT_TOKEN}'
+    st, data = _http_get_json(TONAPI_RATES_URL, params={'tokens': primary_tokens, 'currencies': 'rub,usd'}, headers=hdr, timeout=12)
+    if isinstance(data, dict):
+        out['ton'] = out['ton'] or from_rates(data, ('ton', 'toncoin'))
+        out['usdt'] = out['usdt'] or from_rates(data, ('usdt', 'tether', _TONAPI_USDT_JETTON.lower()))
+    if st != 429 and (not out['ton'] or not out['usdt']):
+        missing = []
+        if not out['ton']:
+            missing.append('ton')
+        if not out['usdt']:
+            missing.append(_TONAPI_USDT_JETTON)
+        if missing:
+            st2, data2 = _http_get_json(TONAPI_RATES_URL, params={'tokens': ','.join(missing), 'currencies': 'rub,usd'}, headers=hdr, timeout=12)
+            if isinstance(data2, dict):
+                out['ton'] = out['ton'] or from_rates(data2, ('ton', 'toncoin'))
+                out['usdt'] = out['usdt'] or from_rates(data2, ('usdt', 'tether', _TONAPI_USDT_JETTON.lower()))
+
     if not out['ton'] or not out['usdt']:
-        try:
-            r = _HTTP.get('https://api.coingecko.com/api/v3/simple/price', params={'ids': 'the-open-network,tether', 'vs_currencies': 'rub'}, headers={'Accept': 'application/json'}, timeout=10)
-            data = r.json()
-            out['ton'] = out['ton'] or val((data.get('the-open-network') or {}).get('rub'))
-            out['usdt'] = out['usdt'] or val((data.get('tether') or {}).get('rub'))
-        except Exception as e:
-            logger.debug(f'CoinGecko fallback failed: {e}')
-    out['usdt'] = out['usdt'] or usd_rub()
-    return {k: v for k, v in out.items() if v}
+        _, cg = _http_get_json(
+            'https://api.coingecko.com/api/v3/simple/price',
+            params={'ids': 'the-open-network,tether', 'vs_currencies': 'rub,usd'},
+            timeout=10,
+        )
+        if isinstance(cg, dict):
+            ton_node = cg.get('the-open-network') or {}
+            usdt_node = cg.get('tether') or {}
+            out['ton'] = out['ton'] or val(ton_node.get('rub'))
+            out['usdt'] = out['usdt'] or val(usdt_node.get('rub'))
+            if not ton_usd_holder['v']:
+                ton_usd_holder['v'] = val(ton_node.get('usd'))
+
+    if not out['ton'] and not ton_usd_holder['v']:
+        _, sf = _http_get_json(_STONFI_TON_ASSET_URL, timeout=10)
+        if isinstance(sf, dict):
+            asset = sf.get('asset') if isinstance(sf.get('asset'), dict) else {}
+            ton_usd_holder['v'] = val(asset.get('dex_price_usd') or asset.get('third_party_price_usd'))
+
+    if not out['usdt']:
+        out['usdt'] = usd_rub()
+    if not out['ton'] and ton_usd_holder['v']:
+        ur = out['usdt'] or usd_rub()
+        if ur:
+            out['ton'] = round(float(ton_usd_holder['v']) * float(ur), 6)
+
+    result = {k: v for k, v in out.items() if v}
+    if result:
+        with _TONAPI_RATES_LOCK:
+            merged = dict(_TONAPI_RATES_CACHE.get('rates') or {})
+            merged.update(result)
+            _TONAPI_RATES_CACHE['rates'] = merged
+            _TONAPI_RATES_CACHE['ts'] = time.time()
+        return merged
+
+    if cached and (now - cached_ts < 1800.0):
+        logger.warning('Using cached TonAPI/fallback rates due to temporary upstream error.')
+        return cached
+    return {}
 def _auto_unit_price_rub(cfg):
     data, src = _fetch_fragment_prices(cfg.get('fragment_jwt'), cfg=cfg)
     if data is None:
@@ -4588,7 +4700,7 @@ def _auto_unit_price_rub(cfg):
     unit = _fragment_unit_price(data, cur)
     if not unit:
         return (None, 'Не смог найти цену звёзд в ответе Fragment Prices. Проверьте FRAGMENT_PRICES_URL.', None)
-    rates = _tonapi_rates_rub()
+    rates = _tonapi_rates_rub(cfg=cfg)
     rub = rates.get('usdt' if cur == FTS_CURRENCY_USDT_TON else 'ton')
     if not rub:
         return (None, 'Не удалось получить курс RUB через TonAPI и резервные источники. Проверьте интернет/FTS_TONAPI_KEY или задайте цену за 1⭐ вручную.', None)
@@ -6356,8 +6468,19 @@ def _start_auto_maintenance(cardinal):
                 if isinstance(cfg, dict):
                     now = time.time()
                     if cfg.get('fragment_jwt') and now - last_balance_check >= FTS_BALANCE_REFRESH_INTERVAL_SEC:
-                        _refresh_fragment_balance(cid)
+                        bal_ok, _bal_msg, updated_cfg = _refresh_fragment_balance(cid)
                         last_balance_check = now
+                        if bal_ok and isinstance(updated_cfg, dict):
+                            bal_ton = updated_cfg.get('balance_ton')
+                            bal_usdt = updated_cfg.get('balance_usdt')
+                            try:
+                                _apply_balance_lot_filter(cardinal, cid, updated_cfg, bal_ton, bal_usdt)
+                            except Exception as bf_err:
+                                logger.debug(f'auto maintenance balance filter skipped: {bf_err}')
+                            try:
+                                _enforce_min_balance_deactivation(cardinal, cid, _get_cfg(cid), bal_ton, bal_usdt)
+                            except Exception as md_err:
+                                logger.debug(f'auto maintenance min balance check skipped: {md_err}')
                     if _cfg_bool(cfg, 'auto_price_fragment_enabled', False) or _cfg_bool(cfg, 'autodump_enabled', False):
                         _maybe_auto_price_update(cardinal, cid)
                         _maybe_autodump_update(cardinal, cid)
@@ -7949,10 +8072,18 @@ def _cb_balance_lot_filter_run(cardinal, call):
     bot = cardinal.telegram.bot
     chat_id = call.message.chat.id
     try:
-        bot.answer_callback_query(call.id, 'Проверяю лоты по балансу…')
+        bot.answer_callback_query(call.id, 'Обновляю баланс и проверяю лоты…')
     except Exception:
         pass
-    ok, msg = _apply_balance_lot_filter(cardinal, chat_id, _get_cfg(chat_id), force=True)
+    cfg_now = _get_cfg(chat_id)
+    if cfg_now.get('fragment_jwt'):
+        _refresh_fragment_balance(chat_id)
+    cfg_fresh = _get_cfg(chat_id)
+    ok, msg = _apply_balance_lot_filter(cardinal, chat_id, cfg_fresh, cfg_fresh.get('balance_ton'), cfg_fresh.get('balance_usdt'), force=True)
+    try:
+        _enforce_min_balance_deactivation(cardinal, chat_id, _get_cfg(chat_id), cfg_fresh.get('balance_ton'), cfg_fresh.get('balance_usdt'))
+    except Exception as e:
+        logger.debug(f'min balance deactivation check failed: {e}')
     bot.send_message(chat_id, ('✅ ' if ok else '⚠️ ') + _h(msg), parse_mode='HTML')
     try:
         _open_pricing(bot, call)
@@ -7970,7 +8101,8 @@ def _refresh(bot, call):
         cfg2 = _get_cfg(chat_id)
         _maybe_auto_price_update(_CARDINAL_REF, chat_id)
         _maybe_autodump_update(_CARDINAL_REF, chat_id)
-        _apply_balance_lot_filter(_CARDINAL_REF, chat_id, cfg2)
+        _apply_balance_lot_filter(_CARDINAL_REF, chat_id, cfg2, cfg2.get('balance_ton'), cfg2.get('balance_usdt'))
+        _enforce_min_balance_deactivation(_CARDINAL_REF, chat_id, _get_cfg(chat_id), cfg2.get('balance_ton'), cfg2.get('balance_usdt'))
     _open_plugin_status(bot, call)
     try:
         bot.answer_callback_query(call.id, 'Обновлено.', show_alert=False)
@@ -9792,6 +9924,15 @@ def _send_pending_item(cardinal, chat_id, item):
             _finalize_order(oid, chat_id, ok=True)
         else:
             _pop_current(chat_id, keep_prompted=False)
+        try:
+            threading.Thread(
+                target=_maybe_auto_deactivate,
+                args=(cardinal, cfg, chat_id),
+                name='FTS-POST-SEND-BAL',
+                daemon=True,
+            ).start()
+        except Exception:
+            pass
         if was_head and _has_queue(chat_id):
             _notify_next_turn(cardinal, chat_id)
         return
